@@ -1,4 +1,4 @@
-const R = require('./build/Logic.js');
+const R = require('./compiled/Logic.js');
 const C = R.CONFIG;
 // mode: idle 不操作; summon 只召唤; merge 召唤+合成; full 全部
 function bot(seed, mode) {

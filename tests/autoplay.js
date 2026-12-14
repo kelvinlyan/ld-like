@@ -1,4 +1,4 @@
-const R = require('./build/Logic.js');
+const R = require('./compiled/Logic.js');
 const C = R.CONFIG;
 function bot(seed, metaBonus) {
   const s = R.createGame({ seed, metaPopBonus: metaBonus || 0 });

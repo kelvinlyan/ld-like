@@ -42,13 +42,13 @@ tests/                       规则测试与自动对局脚本
 | `js/main.js`、`index.html`、`css/style.css` | `assets/scripts/GameController.ts` | 开始界面、HUD、暂停、神话面板、装备背包、格子操作、升级 / Boss 三选一、结算等界面和交互 |
 | `assets/units/*.png`（`js/unit-art.js` 为内嵌备份） | `assets/resources/units/*.png` | 小兵和英雄使用同一批 18 张 PNG，通过 resources 以 Sprite 显示 |
 | `localStorage` 键 `roguelike-td-meta-v1` | `sys.localStorage`，同一个键 | 局外养成点存档 |
-| `test/logic.test.js` 等 | `tests/` | 规则测试，只把引用改成编译后的 `tests/build/Logic.js` |
+| `test/logic.test.js` 等 | `tests/` | 规则测试，只把引用改成编译后的 `tests/compiled/Logic.js` |
 
 坐标说明：浏览器版逻辑画布是 540 × 960，左上角为原点、y 向下。Cocos 版内部沿用这套 540 × 960 坐标，再由 Stage 节点放大 2 倍，对应 1080 × 1920 的设计分辨率，所以布局比例与浏览器版一致。
 
 ## 运行规则测试
 
-`tests/build/` 是由 `assets/scripts/game/Logic.ts` 和 `Config.ts` 编译出的 CommonJS 文件，供 Node 直接运行测试：
+`tests/compiled/` 是由 `assets/scripts/game/Logic.ts` 和 `Config.ts` 编译出的 CommonJS 文件，供 Node 直接运行测试：
 
 ```bash
 cd tests
@@ -60,7 +60,7 @@ node autoplay2.js
 如果修改了 `Logic.ts` 或 `Config.ts`，可以重新编译：
 
 ```bash
-tsc assets/scripts/game/Logic.ts assets/scripts/game/Config.ts --module commonjs --target es2019 --outDir tests/build --skipLibCheck
+tsc assets/scripts/game/Logic.ts assets/scripts/game/Config.ts --module commonjs --target es2019 --outDir tests/compiled --skipLibCheck
 ```
 
 ## 已知说明

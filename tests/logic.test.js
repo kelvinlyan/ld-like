@@ -1,4 +1,4 @@
-const R = require('./build/Logic.js');
+const R = require('./compiled/Logic.js');
 const C = R.CONFIG;
 let pass = 0, fail = 0;
 function ok(cond, msg) { if (cond) { pass++; } else { fail++; console.log('FAIL:', msg); } }
