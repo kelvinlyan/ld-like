@@ -68,3 +68,8 @@ tsc assets/scripts/game/Logic.ts assets/scripts/game/Config.ts --module commonjs
 - 怪物和 Boss 与浏览器版一样，用程序绘制。
 - 字体使用系统字体（Noto Sans CJK SC / PingFang SC / Microsoft YaHei 等），不同系统上的字形和换行可能略有差别。
 - 本工程已用 Cocos Creator 3.8.5 编辑器导入，并成功构建 web-mobile。构建结果能加载 `Main.scene`，开始界面、战斗和召唤后的新角色形象都能显示。调试构建会在画面左下角显示编辑器的性能统计，正式构建不会带这个面板。
+
+## 设计案与参考图
+
+- [docs/正式设计案.md](docs/正式设计案.md)：正式设计案（12 月 14 日修订稿）。标为「暂定」的数值和内容不是用户确认的规则。
+- [docs/references/](docs/references/)：用户上传的参考图，以及每张图对应的说明。
