@@ -168,7 +168,7 @@ function canMergeCell(s, i) {
   const c = s.cells[i];
   if (!c || c.kind !== 'minion') return false;
   if (c.units.length < CONFIG.rules.maxStack) return false;
-  return MINION[c.id].quality !== 'orange';
+  return CONFIG.qualities.indexOf(MINION[c.id].quality) < CONFIG.qualities.length - 1;
 }
 
 function mergeCell(s, i) {
@@ -419,10 +419,11 @@ function spawnFromQueue(s, q) {
 const LAYOUT = {
   W: 540, H: 960,
   cell: 64, gap: 4,
-  boardX: 88, boardY: 372,
+  boardY: 372,
 };
 LAYOUT.boardW = CONFIG.rules.cols * LAYOUT.cell + (CONFIG.rules.cols - 1) * LAYOUT.gap;
 LAYOUT.boardH = CONFIG.rules.rows * LAYOUT.cell + (CONFIG.rules.rows - 1) * LAYOUT.gap;
+LAYOUT.boardX = (LAYOUT.W - LAYOUT.boardW) / 2;
 function cellRect(i) {
   const r = Math.floor(i / CONFIG.rules.cols), c = i % CONFIG.rules.cols;
   return { x: LAYOUT.boardX + c * (LAYOUT.cell + LAYOUT.gap), y: LAYOUT.boardY + r * (LAYOUT.cell + LAYOUT.gap), w: LAYOUT.cell, h: LAYOUT.cell };
@@ -636,7 +637,14 @@ function applySlow(m, slow, effectMul) {
 function attack(s, entry, st, target) {
   const d = entry.def;
   const from = unitPos(entry);
-  s.projectiles.push({ x: from.x, y: from.y - 10, tx: target.uid, t: 0, dur: 0.18, color: projectileColor(d), x0: from.x, y0: from.y - 10 });
+  if (!entry.hero) {
+    const facing = Math.sign(target.x - from.x) || entry.unit.attackPose?.facing || -1;
+    entry.unit.attackPose = { at: s.time, facing, interval: st.interval };
+  }
+  s.projectiles.push({
+    x: from.x, y: from.y - 10, tx: target.uid, tx2: target.x, ty2: target.y, t: 0, dur: 0.18,
+    color: projectileColor(d), x0: from.x, y0: from.y - 10, kind: entry.hero ? null : d.kind,
+  });
   const eff = st.effect;
   const hitOne = (m, mul) => {
     dealDamage(s, m, st.atk * mul, entry, st);
@@ -682,9 +690,9 @@ function applySlowToMaybe() {}
 function projectileColor(d) {
   const q = d.quality;
   if (q === 'white') return '#f4f1ea';
+  if (q === 'green') return '#a8eab0';
   if (q === 'blue') return '#6cc4ff';
   if (q === 'purple') return '#c58cff';
-  if (q === 'orange') return '#ffb347';
   return '#ffe27a';
 }
 

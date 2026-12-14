@@ -25,8 +25,44 @@ function rgba(r: number, g: number, b: number, a: number): Color { return new Co
 function X(x: number): number { return x - L.W / 2; }
 function Y(y: number): number { return L.H / 2 - y; }
 
-const QUALITY_COLOR: any = { white: '#f2efe6', blue: '#4fb3ff', purple: '#b46cff', orange: '#ff9f2e' };
-const UNIT_IDS = ['w_bow', 'w_axe', 'w_fire', 'b_ice', 'b_hammer', 'b_thunder', 'p_frost', 'p_cross', 'p_blast', 'o_wind', 'o_mount', 'o_star', 'h_ranger', 'h_forge', 'h_storm', 'h_frost', 'h_flame', 'h_tempest'];
+const QUALITY_COLOR: Record<string, string> = { white: '#f2efe6', green: '#8bd68a', blue: '#4fb3ff', purple: '#b46cff' };
+const UNIT_IDS: string[] = [...C.minions, ...C.heroes].map(def => def.id);
+const TOP_QUALITY = C.qualities[C.qualities.length - 1];
+const MINION_SCALE = 0.9;
+
+interface MinionMotion {
+    lift: number;
+    sway: number;
+    breath: number;
+    step: number;
+    tilt: number;
+    jump: number;
+    duration: number;
+    effect: 'arrow' | 'slash' | 'flame' | 'impact' | 'spark' | 'frost' | 'star';
+    color: string;
+}
+
+// 位移以单兵显示尺寸为基准，负的 step 表示发射后的后坐。
+const MINION_MOTION: Record<string, MinionMotion> = {
+    bow:     { lift: 0.4, sway: 1.6, breath: 0.025, step: -3, tilt: -7,  jump: 0,   duration: 0.28, effect: 'arrow',  color: '#f5dfb4' },
+    dagger:  { lift: 0.5, sway: 2.4, breath: 0.035, step: 10, tilt: 18,  jump: 1,   duration: 0.29, effect: 'slash',  color: '#fff0d5' },
+    ember:   { lift: 0.6, sway: 0.5, breath: 0.069, step: 2,  tilt: 3,   jump: 4,   duration: 0.40, effect: 'flame',  color: '#ff913c' },
+    iceBow:  { lift: 0.4, sway: 2.2, breath: 0.035, step: -4, tilt: -8,  jump: 1,   duration: 0.32, effect: 'arrow',  color: '#9fecff' },
+    hammer:  { lift: 0,   sway: 1.2, breath: 0.012, step: 6,  tilt: 23,  jump: 0,   duration: 0.38, effect: 'impact', color: '#ffd19a' },
+    rune:    { lift: 1.0, sway: 2.0, breath: 0.024, step: 4,  tilt: 11,  jump: 3,   duration: 0.35, effect: 'spark',  color: '#ffe870' },
+    fan:     { lift: 0.7, sway: 1.8, breath: 0.028, step: 1,  tilt: 14,  jump: 2,   duration: 0.42, effect: 'frost',  color: '#a8e8ff' },
+    cross:   { lift: 0.1, sway: 0.7, breath: 0.018, step: -6, tilt: -6,  jump: 0,   duration: 0.30, effect: 'arrow',  color: '#ffcb86' },
+    fire:    { lift: 1.2, sway: 1.0, breath: 0.045, step: -3, tilt: -8,  jump: 5,   duration: 0.43, effect: 'flame',  color: '#ff6540' },
+    galeBow: { lift: 0.6, sway: 2.0, breath: 0.039, step: 6,  tilt: 9,   jump: 5,   duration: 0.26, effect: 'arrow',  color: '#83f3dc' },
+    shield:  { lift: 0,   sway: 0.9, breath: 0.010, step: 9,  tilt: 8,   jump: 0,   duration: 0.36, effect: 'impact', color: '#ffd18b' },
+    star:    { lift: 1.6, sway: 1.7, breath: 0.028, step: 2,  tilt: 6,   jump: 6,   duration: 0.44, effect: 'star',   color: '#ffe5a1' },
+};
+
+interface MinionUnit {
+    uid: number;
+    silence: number;
+    attackPose?: { at: number; facing: number; interval: number };
+}
 
 interface Rect { x: number; y: number; w: number; h: number; }
 function inRect(p: { x: number; y: number }, r: Rect, pad = 0): boolean {
@@ -208,7 +244,7 @@ export class GameController extends Component {
         this.stage = mkNode('Stage', canvas, L.W, L.H);
         this.stage.setScale(2, 2, 1);
 
-        // 背景（由浏览器版 render.js 的 drawBackground + drawPath 原样渲染成图片）
+        // 洞窟底图与按实际格线、行走路线绘制的战场表层。
         const bg = mkNode('Background', this.stage, L.W, L.H);
         const bgSp = bg.addComponent(Sprite);
         bgSp.sizeMode = Sprite.SizeMode.CUSTOM;
@@ -216,6 +252,8 @@ export class GameController extends Component {
         ui(bg).setContentSize(L.W, L.H);
         this.hudRefs.bg = bgSp;
 
+        const arena = mkNode('ArenaSurface', this.stage);
+        this.drawArena(new Pen(arena.addComponent(Graphics)));
         const board = mkNode('Board', this.stage);
         this.boardG = board.addComponent(Graphics);
         const shadows = mkNode('UnitShadows', this.stage);
@@ -264,13 +302,14 @@ export class GameController extends Component {
         const wave = mkNode('WaveBox', H, 270, 92);
         placeTL(wave, 135, 22);
         const wg = wave.addComponent(Graphics);
-        wg.fillColor = hex('#4d2a12'); wg.roundRect(-135, -46 - 5, 270, 92, 14); wg.fill();
-        wg.fillColor = hex('#a5652f'); wg.roundRect(-135, -46, 270, 92, 14); wg.fill();
-        wg.fillColor = hex('#c98a4b'); wg.roundRect(-130, 0, 260, 41, 10); wg.fill();
-        wg.strokeColor = hex('#6e3f1c'); wg.lineWidth = 5; wg.roundRect(-135, -46, 270, 92, 14); wg.stroke();
-        refs.waveText = mkLabel('WaveText', wave, 'WAVE 1', { size: 38, outline: '#5a3010', outlineW: 3 });
+        wg.fillColor = rgba(23, 19, 25, 0.58); wg.roundRect(-135, -52, 270, 92, 14); wg.fill();
+        wg.fillColor = hex('#4b3e43'); wg.roundRect(-135, -46, 270, 92, 14); wg.fill();
+        wg.fillColor = hex('#654f51'); wg.roundRect(-130, -39, 260, 79, 10); wg.fill();
+        wg.strokeColor = hex('#352a33'); wg.lineWidth = 3; wg.roundRect(-135, -46, 270, 92, 14); wg.stroke();
+        wg.strokeColor = hex('#a58676'); wg.lineWidth = 1.5; wg.moveTo(-119, 40); wg.lineTo(119, 40); wg.stroke();
+        refs.waveText = mkLabel('WaveText', wave, 'WAVE 1', { size: 38, color: '#fff0d8', outline: '#32262e', outlineW: 3 });
         refs.waveText.node.setPosition(0, 14, 0);
-        refs.waveClock = mkLabel('WaveClock', wave, '00:18', { size: 28, outline: '#5a3010', outlineW: 2 });
+        refs.waveClock = mkLabel('WaveClock', wave, '00:18', { size: 28, outline: '#32262e', outlineW: 2 });
         refs.waveClock.node.setPosition(0, -22, 0);
 
         // 波次进度条
@@ -329,7 +368,8 @@ export class GameController extends Component {
 
         // 野怪按钮
         const elite = mkNode('EliteButton', H, 62, 84);
-        placeTL(elite, 8, 262);
+        const eliteY = 230;
+        placeTL(elite, 8, eliteY);
         const eg = elite.addComponent(Graphics);
         eg.fillColor = hex('#22140a'); eg.roundRect(-31, -42 - 4, 62, 84, 14); eg.fill();
         eg.fillColor = hex('#4f3322'); eg.roundRect(-31, -42, 62, 84, 14); eg.fill();
@@ -340,16 +380,16 @@ export class GameController extends Component {
         refs.eliteLabel = mkLabel('EliteLabel', elite, '野怪', { size: 20 });
         refs.eliteLabel.node.setPosition(0, -14, 0);
         refs.eliteCd = mkLabel('EliteCd', H, '', { size: 16, color: '#ffe066', outline: '#000000', outlineW: 2 });
-        placeCenter(refs.eliteCd.node, 8 + 31, 262 + 84 + 12);
+        placeCenter(refs.eliteCd.node, 8 + 31, eliteY + 84 + 12);
         refs.eliteOpacity = elite.addComponent(UIOpacity);
-        refs.elite = { x: 8, y: 262, w: 62, h: 84 };
+        refs.elite = { x: 8, y: eliteY, w: 62, h: 84 };
 
         // 金币与人口
         const res = mkNode('ResourceBar', H, 300, 46);
         placeTL(res, 120, 742);
         const rg = res.addComponent(Graphics);
-        rg.fillColor = rgba(70, 38, 40, 0.85); rg.roundRect(-150, -23, 300, 46, 23); rg.fill();
-        rg.strokeColor = hex('#4a2628'); rg.lineWidth = 3; rg.roundRect(-150, -23, 300, 46, 23); rg.stroke();
+        rg.fillColor = rgba(42, 35, 44, 0.91); rg.roundRect(-150, -23, 300, 46, 23); rg.fill();
+        rg.strokeColor = hex('#8b6c63'); rg.lineWidth = 1.6; rg.roundRect(-150, -23, 300, 46, 23); rg.stroke();
         this.drawCoin(rg, -100, 0, 14);
         refs.goldText = mkLabel('GoldText', res, '150', { size: 26 });
         refs.goldText.node.setPosition(-62, 0, 0);
@@ -379,11 +419,13 @@ export class GameController extends Component {
         const sum = mkNode('SummonButton', H, sumW, 118);
         placeTL(sum, sx, bottomY - 118);
         const sg = sum.addComponent(Graphics);
-        sg.fillColor = hex('#5e3c00'); sg.roundRect(-sumW / 2, -59 - 7, sumW, 118, 18); sg.fill();
-        sg.fillColor = hex('#f2b21f'); sg.roundRect(-sumW / 2, -59, sumW, 118, 18); sg.fill();
-        sg.fillColor = hex('#ffd23a'); sg.roundRect(-sumW / 2 + 5, -59 + 118 * 0.38, sumW - 10, 118 * 0.62 - 5, 14); sg.fill();
-        sg.strokeColor = hex('#8a5a00'); sg.lineWidth = 5; sg.roundRect(-sumW / 2, -59, sumW, 118, 18); sg.stroke();
-        mkLabel('SummonLabel', sum, '召 唤', { size: 44, outline: '#8a5a00', outlineW: 3 }).node.setPosition(0, 16, 0);
+        sg.fillColor = hex('#40282b'); sg.roundRect(-sumW / 2, -66, sumW, 118, 18); sg.fill();
+        sg.fillColor = hex('#b8732c'); sg.roundRect(-sumW / 2, -59, sumW, 118, 18); sg.fill();
+        sg.fillColor = hex('#efb94f'); sg.roundRect(-sumW / 2 + 5, -52, sumW - 10, 105, 14); sg.fill();
+        sg.strokeColor = hex('#53343a'); sg.lineWidth = 3; sg.roundRect(-sumW / 2, -59, sumW, 118, 18); sg.stroke();
+        sg.strokeColor = hex('#ffe09c'); sg.lineWidth = 2; sg.moveTo(-85, 51); sg.lineTo(85, 51); sg.stroke();
+        sg.fillColor = hex('#71462f'); sg.roundRect(-48, -44, 96, 32, 14); sg.fill();
+        mkLabel('SummonLabel', sum, '召 唤', { size: 44, outline: '#6a432e', outlineW: 3 }).node.setPosition(0, 16, 0);
         this.drawCoin(sg, -16, -28, 11);
         refs.costText = mkLabel('CostText', sum, '30', { size: 26, outline: '#8a5a00', outlineW: 2 });
         refs.costText.node.setPosition(14, -28, 0);
@@ -762,8 +804,77 @@ export class GameController extends Component {
         const k = Math.min(maxW / ow, maxH / oh);
         ui(u.node).setContentSize(ow * k, oh * k);
         u.node.setPosition(X(x), Y(footY), 0);
+        u.node.setScale(1, 1, 1);
+        u.node.angle = 0;
         u.node.getComponent(UIOpacity)!.opacity = alpha;
         return u;
+    }
+
+    private drawArena(p: Pen) {
+        const path = R.PATH;
+        const trackW = path.R - path.L, trackH = path.B - path.T;
+        p.rrStroke(path.L, path.T + 3, trackW, trackH, 22, rgba(54, 35, 37, 0.27), 52);
+        p.rrStroke(path.L, path.T, trackW, trackH, 23, rgba(104, 64, 54, 0.38), 48);
+        p.rrStroke(path.L, path.T, trackW, trackH, 23, rgba(218, 148, 106, 0.36), 42);
+        p.rrStroke(path.L, path.T - 3, trackW, trackH, 23, rgba(236, 174, 126, 0.19), 29);
+
+        // 沿四条真实路径绘制磨痕，拐角处留出连续的土路。
+        path.segs.forEach((segment: { a: number[]; b: number[]; len: number }, side: number) => {
+            const dx = (segment.b[0] - segment.a[0]) / segment.len;
+            const dy = (segment.b[1] - segment.a[1]) / segment.len;
+            for (let at = 35, i = 0; at < segment.len - 30; at += 19, i++) {
+                const lateral = (i * 19 + side * 11) % 33 - 16;
+                const x = segment.a[0] + dx * at - dy * lateral;
+                const y = segment.a[1] + dy * at + dx * lateral;
+                const length = 3 + (i * 7 + side) % 10;
+                p.line(x, y, x + dx * length + dy, y + dy * length + dx,
+                    i % 3 === 0 ? rgba(109, 65, 55, 0.32) : rgba(247, 192, 140, 0.28), 1.2);
+                if (i % 4 === 1) {
+                    const edge = (i + side) % 3 === 0 ? -22 : 22;
+                    const grainX = segment.a[0] + dx * (at + 4) - dy * edge;
+                    const grainY = segment.a[1] + dy * (at + 4) + dx * edge;
+                    p.ellipseFill(grainX, grainY, dx ? 3.4 : 1.7, dy ? 3.4 : 1.7, rgba(115, 71, 57, 0.37));
+                    p.ellipseFill(grainX - 0.7, grainY - 0.8, 1.45, 0.85, rgba(234, 174, 126, 0.45));
+                }
+            }
+        });
+        p.ellipseFill(path.L, path.B + 3, 15, 9, rgba(74, 42, 38, 0.75));
+        p.ellipseStroke(path.L, path.B + 1, 14, 8, hex('#daae79'), 1.8);
+        p.line(path.L, path.B + 6, path.L, path.B - 4, hex('#ffe2ad'), 1.8);
+        p.line(path.L - 4, path.B, path.L, path.B - 4, hex('#ffe2ad'), 1.8);
+        p.line(path.L, path.B - 4, path.L + 4, path.B, hex('#ffe2ad'), 1.8);
+
+        const x = L.boardX - 9, y = L.boardY - 9, w = L.boardW + 18, h = L.boardH + 18;
+        const slab = [
+            [x, y + 14], [x + 11, y + 2], [x + w * 0.25, y], [x + w * 0.47, y + 2],
+            [x + w * 0.73, y - 1], [x + w - 10, y + 2], [x + w, y + 14],
+            [x + w - 2, y + h * 0.52], [x + w, y + h - 13], [x + w - 10, y + h - 2],
+            [x + w * 0.69, y + h], [x + w * 0.42, y + h - 2], [x + 12, y + h],
+            [x + 1, y + h - 12], [x + 2, y + h * 0.58],
+        ];
+        p.poly(slab.map(([px, py]) => [px + 2, py + 9]), rgba(46, 27, 31, 0.50));
+        p.poly(slab.map(([px, py]) => [px, py + 5]), hex('#4a323d'), hex('#3c2a34'), 2);
+        p.poly(slab, hex('#916d73', 0.86), hex('#48323c'), 2.5);
+        p.line(x + 13, y + 4, x + w * 0.42, y + 4, rgba(233, 183, 159, 0.53), 1.5);
+        p.line(x + w * 0.63, y + 4, x + w - 13, y + 5, rgba(233, 183, 159, 0.45), 1.5);
+        p.line(x + 14, y + h - 4, x + w - 12, y + h - 4, rgba(68, 43, 55, 0.72), 2);
+
+        // 浅色石面、背光下沿和细凿痕，交互高亮在另一层绘制。
+        for (let i = 0; i < R.CELLS; i++) {
+            const r = R.cellRect(i);
+            const tint = (i + Math.floor(i / C.rules.cols)) % 3;
+            p.rrFillStroke(r.x, r.y, r.w, r.h, 6, hex(['#916c77', '#8b6672', '#946e76'][tint], 0.44),
+                rgba(73, 47, 60, 0.56), 1.4);
+            p.line(r.x + 7, r.y + 3, r.x + r.w - 9, r.y + 3, rgba(240, 200, 183, 0.25), 1.1);
+            p.line(r.x + 7, r.y + r.h - 3, r.x + r.w - 7, r.y + r.h - 3, rgba(65, 43, 56, 0.27), 1.2);
+            const chipX = r.x + 8 + (i * 23) % 40;
+            const chipY = r.y + 11 + (i * 17) % 34;
+            p.line(chipX, chipY, chipX + 5 + i % 6, chipY - 1, rgba(238, 195, 177, 0.21), 1.2);
+            if (i % 3 === 0) {
+                p.line(r.x + 3, r.y + 18, r.x + 8, r.y + 22, rgba(78, 51, 59, 0.31), 1.1);
+                p.line(r.x + 8, r.y + 22, r.x + 10, r.y + 28, rgba(78, 51, 59, 0.31), 1.1);
+            }
+        }
     }
 
     private drawBoard() {
@@ -771,14 +882,13 @@ export class GameController extends Component {
         const g = this.boardG;
         g.clear();
         const p = new Pen(g);
-        const pad = 8;
-        p.rrFillStroke(L.boardX - pad, L.boardY - pad, L.boardW + pad * 2, L.boardH + pad * 2, 14, hex('#5a3140'), hex('#3a1f2c'), 4);
         for (let i = 0; i < R.CELLS; i++) {
             const r = R.cellRect(i);
             const c = s.cells[i];
-            p.rrFillStroke(r.x, r.y, r.w, r.h, 8, hex(c ? '#7a4656' : '#6e3f50'), hex('#4a2836'), 2);
             if (c && c.kind === 'minion') {
-                p.rrFill(r.x + 6, r.y + r.h - 8, r.w - 12, 4, 2, hex(QUALITY_COLOR[R.MINION[c.id].quality]));
+                const color = QUALITY_COLOR[R.MINION[c.id].quality];
+                p.rrFill(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 5, hex(color, 0.1));
+                p.rrFill(r.x + (r.w - 19) / 2, r.y + r.h - 5, 19, 2.5, 1.25, hex(color, 0.9));
             }
             if (this.view.dropTarget === i) {
                 p.rrFillStroke(r.x, r.y, r.w, r.h, 8, rgba(255, 230, 120, 0.35), hex('#ffe678'), 3);
@@ -817,15 +927,16 @@ export class GameController extends Component {
                 this.drawHero(c, ctr.x, ctr.y - 2, 1.05, alpha, p);
             } else {
                 const n = c.units.length;
-                const positions = n === 1 ? [[0, 1, 1.2]] : n === 2 ? [[-15, 4, 0.8], [15, 4, 0.8]] : [[-16, 11, 0.7], [16, 11, 0.7], [0, -10, 0.7]];
-                c.units.forEach((u: any, k: number) => {
-                    const q = positions[k];
-                    this.drawMinion(c.id, ctr.x + q[0], ctr.y + q[1], q[2], u.silence > 0, alpha, p);
-                });
+                // 三个并排时先画后排，按同一个尺寸显示，位置复用战斗坐标。
+                const order = n === 3 ? [2, 0, 1] : n === 2 ? [0, 1] : [0];
+                for (const k of order) {
+                    const pos = R.unitPos({ cell: i, n, k });
+                    this.drawMinion(c.id, pos.x, pos.y + 2, MINION_SCALE, alpha, p, c.units[k]);
+                }
                 if (n === 3) {
                     // 满 3 个的提示
                     const bx = ctr.x + 26, by = ctr.y - 25;
-                    p.circleFill(bx, by, 7, hex(R.MINION[c.id].quality === 'orange' ? '#bbb' : '#ffe066'));
+                    p.circleFill(bx, by, 7, hex(R.MINION[c.id].quality === TOP_QUALITY ? '#bbb' : '#ffe066'));
                     p.circleStroke(bx, by, 7, hex('#3b2430'), 1.5);
                     const lb = this.takeLabel(this.badgeLabels, this.unitLayer, 10);
                     lb.fontSize = 10; lb.lineHeight = 13; lb.color = hex('#3b2430');
@@ -838,16 +949,34 @@ export class GameController extends Component {
         if (view.dragFrom != null && view.dragPos && s.cells[view.dragFrom]) {
             const c = s.cells[view.dragFrom];
             if (c.kind === 'hero') this.drawHero(c, view.dragPos.x, view.dragPos.y, 1.05, 217, p, true);
-            else this.drawMinion(c.id, view.dragPos.x, view.dragPos.y, 1.1, false, 217, p);
+            else this.drawMinion(c.id, view.dragPos.x, view.dragPos.y, MINION_SCALE, 217, p);
         }
         // 保证文字在图片之上
         for (const pool of [this.badgeLabels, this.silenceLabels]) for (const lb of pool.items) if (lb.node.active) lb.node.setSiblingIndex(this.unitLayer.children.length - 1);
     }
 
-    private drawMinion(id: string, x: number, y: number, s: number, silenced: boolean, alpha: number, p: Pen) {
-        p.ellipseFill(x, y + 15 * s, 14 * s, 4.5 * s, rgba(0, 0, 0, 0.22 * alpha / 255));
-        this.putUnitImage(this.unitPool, id, x, y + 16 * s, 40 * s, 40 * s, alpha);
-        if (silenced) this.drawSilence(p, x, y, s);
+    private drawMinion(id: string, x: number, y: number, size: number, alpha: number, p: Pen, unit?: MinionUnit) {
+        const motion = MINION_MOTION[R.MINION[id].kind];
+        const pose = unit?.attackPose;
+        const facing = pose?.facing ?? -1;
+        const phase = unit ? this.state.time * 4.2 + unit.uid * 2.399 : 0;
+        const wave = Math.sin(phase);
+        const duration = pose ? Math.min(motion.duration, pose.interval * 0.8) : motion.duration;
+        const elapsed = pose ? Math.max(0, this.state.time - pose.at) : duration;
+        const progress = Math.min(1, elapsed / duration);
+        const release = (1 - progress) * (1 - progress);
+        const followThrough = Math.sin(Math.PI * progress) * (1 - progress);
+        const lift = unit ? motion.lift * (0.5 + 0.5 * wave) + motion.jump * followThrough : 0;
+        const step = facing * motion.step * release;
+        const squash = motion.breath * wave + 0.09 * (release - followThrough);
+        const bodyX = x + step * size;
+        p.ellipseFill(bodyX, y + 15 * size, (14 - lift * 0.5) * size, 4.5 * size, rgba(0, 0, 0, (0.22 - lift * 0.018) * alpha / 255));
+        const image = this.putUnitImage(this.unitPool, id, bodyX, y + (16 - lift) * size, 40 * size, 40 * size, alpha);
+        if (image) {
+            image.node.setScale(-facing * (1 + squash * 0.6), 1 - squash, 1);
+            image.node.angle = -facing * (motion.sway * wave + motion.tilt * (release - 0.4 * followThrough));
+        }
+        if (unit && unit.silence > 0) this.drawSilence(p, x, y, size);
     }
 
     private drawHero(hero: any, x: number, y: number, s: number, alpha: number, p: Pen, ghost = false) {
@@ -979,9 +1108,14 @@ export class GameController extends Component {
         for (const pr of s.projectiles) {
             const t = pr.t / pr.dur;
             const tx = pr.tx2 != null ? pr.tx2 : pr.x0, ty = pr.ty2 != null ? pr.ty2 : pr.y0;
-            const x = pr.x0 + (tx - pr.x0) * t, y = pr.y0 + (ty - pr.y0) * t - Math.sin(t * Math.PI) * 14;
-            p.circleFill(x, y, 4.5, hex(pr.color));
-            p.circleStroke(x, y, 4.5, rgba(40, 20, 30, 0.7), 1.2);
+            const motion = MINION_MOTION[pr.kind];
+            if (motion) {
+                this.drawMinionAttack(p, motion, pr.x0, pr.y0, tx, ty, t);
+            } else {
+                const x = pr.x0 + (tx - pr.x0) * t, y = pr.y0 + (ty - pr.y0) * t - Math.sin(t * Math.PI) * 14;
+                p.circleFill(x, y, 4.5, hex(pr.color));
+                p.circleStroke(x, y, 4.5, rgba(40, 20, 30, 0.7), 1.2);
+            }
         }
         for (const e of s.effects) {
             const a = Math.max(0, e.t / 0.35);
@@ -1007,6 +1141,47 @@ export class GameController extends Component {
         }
         for (let i = this.floatLabels.used; i < this.floatLabels.items.length; i++) this.floatLabels.items[i].node.active = false;
         for (let i = this.monsterLabels.used; i < this.monsterLabels.items.length; i++) this.monsterLabels.items[i].node.active = false;
+    }
+
+    private drawMinionAttack(p: Pen, motion: MinionMotion, x0: number, y0: number, tx: number, ty: number, t: number) {
+        const dx = tx - x0, dy = ty - y0;
+        const angle = Math.atan2(dy, dx);
+        const ux = Math.cos(angle), uy = Math.sin(angle);
+        const color = hex(motion.color);
+        const fade = hex(motion.color, 1 - t);
+        const x = x0 + dx * t, y = y0 + dy * t;
+        switch (motion.effect) {
+            case 'arrow':
+                p.line(x - ux * 14, y - uy * 14, x, y, color, 2);
+                p.poly([[x + ux * 5, y + uy * 5], [x - uy * 3, y + ux * 3], [x + uy * 3, y - ux * 3]], color);
+                break;
+            case 'slash': {
+                const sweep = angle + (t - 0.5) * 1.7;
+                const point = (a: number, r: number) => [x0 + Math.cos(a) * r, y0 + Math.sin(a) * r];
+                p.poly([point(sweep - 0.55, 11), point(sweep - 0.22, 22), point(sweep + 0.38, 17), point(sweep + 0.15, 11)], fade);
+                break;
+            }
+            case 'impact':
+                p.ellipseStroke(x0 + ux * 15, y0 + uy * 15 + 8, 7 + t * 13, 3 + t * 5, fade, 2);
+                break;
+            case 'spark':
+                p.line(x0, y0, x - uy * 5, y + ux * 5, fade, 2);
+                p.line(x - uy * 5, y + ux * 5, x + ux * 5, y + uy * 5, color, 2);
+                break;
+            case 'frost':
+                p.line(x - uy * 6, y + ux * 6, x + ux * 5, y + uy * 5, color, 2);
+                p.line(x + uy * 6, y - ux * 6, x + ux * 5, y + uy * 5, color, 2);
+                break;
+            case 'star':
+                p.poly([[x, y - 6], [x + 2, y - 2], [x + 6, y], [x + 2, y + 2],
+                    [x, y + 6], [x - 2, y + 2], [x - 6, y], [x - 2, y - 2]], color);
+                break;
+            case 'flame':
+                p.line(x - ux * 9, y - uy * 9, x, y, fade, 4);
+                p.circleFill(x, y, 4.5, color);
+                p.circleFill(x + ux, y + uy, 2, hex('#fff2bd'));
+                break;
+        }
     }
 
 
@@ -1137,7 +1312,7 @@ export class GameController extends Component {
             showMerge = R.canMergeCell(s, i);
             showSell = true;
             sellText = '售出 +' + R.sellPrice(s, d.quality);
-            if (c.units.length === 3 && d.quality === 'orange') info += ' · 橙色不能再合成';
+            if (c.units.length === 3 && d.quality === TOP_QUALITY) info += ' · 最高品质不能再合成';
         } else {
             const d = R.HERO[c.heroId];
             info = d.name + '（英雄，不能出售）';
@@ -1650,7 +1825,7 @@ export class GameController extends Component {
             const res = R.summon(s);
             if (res.ok) {
                 const d = R.MINION[res.id];
-                if (d.quality === 'purple' || d.quality === 'orange') this.toast('召唤出' + C.qualityNames[d.quality] + '小兵：' + d.name);
+                if (C.qualities.indexOf(d.quality) >= 2) this.toast('召唤出' + C.qualityNames[d.quality] + '小兵：' + d.name);
             }
             s.selected = null;
             this.updateCellActions();

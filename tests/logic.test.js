@@ -42,11 +42,25 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   put(s, 0, 'w_fire', 3);
   ok(R.canMergeCell(s, 0), 'can merge 3 white');
   const m = R.mergeCell(s, 0);
-  ok(m.ok && R.MINION[m.id].quality === 'blue' && s.cells[0].units.length === 1, 'merge -> blue');
-  put(s, 1, 'b_ice', 3); const m2 = R.mergeCell(s, 1); ok(R.MINION[m2.id].quality === 'purple', 'blue->purple');
-  put(s, 2, 'p_blast', 3); const m3 = R.mergeCell(s, 2); ok(R.MINION[m3.id].quality === 'orange', 'purple->orange');
-  put(s, 3, 'o_wind', 3); ok(!R.canMergeCell(s, 3) && !R.mergeCell(s, 3).ok, 'orange cannot merge');
+  ok(m.ok && R.MINION[m.id].quality === 'green' && s.cells[0].units.length === 1, 'white->green');
+  put(s, 1, 'b_ice', 3); const m2 = R.mergeCell(s, 1); ok(R.MINION[m2.id].quality === 'blue', 'green->blue');
+  put(s, 2, 'p_blast', 3); const m3 = R.mergeCell(s, 2); ok(R.MINION[m3.id].quality === 'purple', 'blue->purple');
+  put(s, 3, 'o_wind', 3); ok(!R.canMergeCell(s, 3) && !R.mergeCell(s, 3).ok, 'purple cannot merge');
   put(s, 4, 'w_bow', 2); ok(!R.canMergeCell(s, 4), '2 cannot merge');
+}
+// Each attacking minion owns its pose, including on a lethal hit.
+{
+  const s = fresh(); s.cells.fill(null);
+  put(s, 0, 'w_axe', 2);
+  const [attacker, partner] = R.allUnits(s);
+  const from = R.unitPos(attacker);
+  const target = { uid: s.nextUid++, x: from.x + 36, y: from.y, type: 'normal', alive: true, hp: 1, maxHp: 1 };
+  const stats = R.unitStats(s, attacker);
+  R.attack(s, attacker, stats, target);
+  const pose = attacker.unit.attackPose;
+  ok(!target.alive && pose.at === s.time && pose.facing === 1 && pose.interval === stats.interval, 'lethal hit still starts attack pose');
+  ok(!partner.unit.attackPose, 'stack mates have independent animation');
+  ok(s.projectiles[0].kind === 'dagger' && s.projectiles[0].tx2 === target.x, 'dagger effect retains the defeated target position');
 }
 // 拖动换位
 {

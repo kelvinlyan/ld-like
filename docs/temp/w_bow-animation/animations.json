@@ -1,0 +1,53 @@
+{
+  "frameSize": [
+    256,
+    256
+  ],
+  "pivotPixelsTopLeft": [
+    132,
+    222
+  ],
+  "order": "left-to-right",
+  "clips": {
+    "idle": {
+      "frames": [
+        "frames/idle/01.png",
+        "frames/idle/02.png",
+        "frames/idle/03.png",
+        "frames/idle/04.png"
+      ],
+      "sheet": "idle-sheet.png",
+      "frameDurationsMs": [
+        360,
+        210,
+        270,
+        360
+      ],
+      "durationMs": 1200,
+      "loop": true
+    },
+    "attack": {
+      "frames": [
+        "frames/attack/01.png",
+        "frames/attack/02.png",
+        "frames/attack/03.png",
+        "frames/attack/04.png",
+        "frames/attack/05.png",
+        "frames/attack/06.png"
+      ],
+      "sheet": "attack-sheet.png",
+      "frameDurationsMs": [
+        80,
+        110,
+        260,
+        75,
+        175,
+        300
+      ],
+      "durationMs": 1000,
+      "loop": false,
+      "releaseFrameIndex": 3,
+      "releaseTimeMs": 450
+    }
+  }
+}

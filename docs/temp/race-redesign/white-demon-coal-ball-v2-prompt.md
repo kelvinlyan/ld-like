@@ -1,0 +1,5 @@
+# 白色品质 · 煤团余烬版
+
+内置 imagegen，开启透明背景。编辑基准为 `white-demon-coal-ball.png`。
+
+Use case: identity-preserve precise object edit. Edit the attached transparent coal demon sprite, preserving the original silhouette, two existing short horns, body size, pose, charcoal-black base colors, shading and outline. Add just ONE small concentrated orange ember glow inside the coal, off-center near the lower-left edge. Make it a short angular hairline split of glowing deep burnt orange with a very small warmer amber core; a subtle narrow reddish spill immediately adjacent to the crack is fine. The crack is irregular and asymmetrical, clearly a fissure in coal and never a face or mouth. Keep the bright area under five percent of the sprite. White-rarity simple game sprite, still primarily black. Do not add fire above it, detached sparks, new appendages, eyes, mouth, arms, legs, feet, cloth, props, outline glow or background light. Preserve complete real alpha transparency outside the existing silhouette, square canvas, framing, and art style. Exactly one sprite.
