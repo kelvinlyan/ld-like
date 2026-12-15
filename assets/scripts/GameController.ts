@@ -7,6 +7,7 @@ import {
     resources, sys, Vec3, EventTouch, Layers, tween, view,
 } from 'cc';
 import R from './game/Logic';
+import { GUIDE_LEVELS, GuideEntry, MINION_GUIDE, guideStats } from './game/MinionGuide';
 
 const { ccclass } = _decorator;
 
@@ -25,7 +26,7 @@ function rgba(r: number, g: number, b: number, a: number): Color { return new Co
 function X(x: number): number { return x - L.W / 2; }
 function Y(y: number): number { return L.H / 2 - y; }
 
-const QUALITY_COLOR: Record<string, string> = { white: '#f2efe6', green: '#8bd68a', blue: '#4fb3ff', purple: '#b46cff' };
+const QUALITY_COLOR: Record<string, string> = { white: '#f2efe6', green: '#8bd68a', blue: '#4fb3ff', purple: '#b46cff', orange: '#ffad58' };
 const UNIT_IDS: string[] = [...C.minions, ...C.heroes].map(def => def.id);
 const TOP_QUALITY = C.qualities[C.qualities.length - 1];
 const MINION_SCALE = 0.9;
@@ -65,6 +66,9 @@ interface MinionUnit {
 }
 
 interface Rect { x: number; y: number; w: number; h: number; }
+interface MenuAction { id: string; rect: Rect; }
+interface GuidePortrait { sprite: Sprite; id: string; size: number; }
+const GUIDE_DETAIL_RECT: Rect = { x: 45, y: 264, w: 128, h: 36 };
 function inRect(p: { x: number; y: number }, r: Rect, pad = 0): boolean {
     return p.x >= r.x - pad && p.x <= r.x + r.w + pad && p.y >= r.y - pad && p.y <= r.y + r.h + pad;
 }
@@ -195,8 +199,22 @@ export class GameController extends Component {
 
     // 命中区域（浏览器坐标），每帧由布局函数写入
     private hits: any = {};
-    private startProv: Node | null = null;
-    private startRules: Node | null = null;
+    private home!: Node;
+    private homeBackground!: Sprite;
+    private homePoints!: Label;
+    private homeActions: MenuAction[] = [];
+    private guide!: Node;
+    private guideRoster!: Node;
+    private guideSpotlight!: Node;
+    private guideDetail!: Node;
+    private guideListActions: MenuAction[] = [];
+    private guideDetailActions: MenuAction[] = [];
+    private guidePortraits: GuidePortrait[] = [];
+    private guideIndex = 0;
+    private guideGroup: 'minions' | 'heroes' = 'minions';
+    private guideArmedIndex: number | null = null;
+    private guidePage: 'base' | 'growth' = 'base';
+    private guideLevel = 0;
 
     onLoad() {
         this.meta = this.loadMeta();
@@ -221,7 +239,10 @@ export class GameController extends Component {
         UNIT_IDS.forEach((id) => {
             resources.load('units/' + id + '/spriteFrame', SpriteFrame, (err, sf) => {
                 if (err || !sf) { this.artFailed.push(id); console.error('[肉鸽塔防] 角色图片加载失败：' + id, err); }
-                else this.frames[id] = sf;
+                else {
+                    this.frames[id] = sf;
+                    for (const portrait of this.guidePortraits) if (portrait.id === id) this.setGuidePortrait(portrait);
+                }
                 left--;
                 if (left === 0) {
                     this.artReady = true;
@@ -232,6 +253,10 @@ export class GameController extends Component {
         resources.load('bg/spriteFrame', SpriteFrame, (err, sf) => {
             if (!err && sf && this.hudRefs.bg) { this.hudRefs.bg.spriteFrame = sf; }
             else if (err) console.error('[肉鸽塔防] 背景加载失败', err);
+        });
+        resources.load('home-outpost/spriteFrame', SpriteFrame, (err, sf) => {
+            if (sf && !err) this.homeBackground.spriteFrame = sf;
+            else if (err) console.error('[肉鸽塔防] 主界面背景加载失败', err);
         });
     }
 
@@ -270,6 +295,8 @@ export class GameController extends Component {
         this.buildHud();
         this.buildCellActions();
         this.buildPanels();
+        this.buildHome();
+        this.buildMinionGuide();
     }
 
     // 圆角面板背景：用 Graphics 画
@@ -309,7 +336,7 @@ export class GameController extends Component {
         wg.strokeColor = hex('#a58676'); wg.lineWidth = 1.5; wg.moveTo(-119, 40); wg.lineTo(119, 40); wg.stroke();
         refs.waveText = mkLabel('WaveText', wave, 'WAVE 1', { size: 38, color: '#fff0d8', outline: '#32262e', outlineW: 3 });
         refs.waveText.node.setPosition(0, 14, 0);
-        refs.waveClock = mkLabel('WaveClock', wave, '00:18', { size: 28, outline: '#32262e', outlineW: 2 });
+        refs.waveClock = mkLabel('WaveClock', wave, this.fmtTime(C.waves.interval), { size: 28, outline: '#32262e', outlineW: 2 });
         refs.waveClock.node.setPosition(0, -22, 0);
 
         // 波次进度条
@@ -476,7 +503,7 @@ export class GameController extends Component {
         g.strokeColor = hex('#1b212b'); g.lineWidth = 5; g.roundRect(-s / 2, -s / 2, s, s, 22); g.stroke();
         if (kind === 'myth') {
             mkLabel('MythIcon', n, '♛', { size: 40, color: '#ffcf4a', outline: '#8a3a00', outlineW: 2 }).node.setPosition(0, 14, 0);
-            mkLabel('MythText', n, '神话', { size: 22 }).node.setPosition(0, -26, 0);
+            mkLabel('MythText', n, '传奇', { size: 22 }).node.setPosition(0, -26, 0);
         } else {
             // 背包图标
             g.fillColor = hex('#0f5a2e'); g.roundRect(-22, -8 - 20, 44, 40, 8); g.fill();
@@ -566,7 +593,7 @@ export class GameController extends Component {
             const rowH = 104, gap = 10;
             const h = 14 + 44 + 8 + 40 + 10 + 6 * rowH + 5 * gap + 14;
             const panel = this.panelBox(m, 480, h);
-            const head = mkLabel('Head', panel, '神话 · 可合成英雄', { size: 28, align: Label.HorizontalAlign.LEFT, w: 400 });
+            const head = mkLabel('Head', panel, '传奇英雄', { size: 28, color: '#ffc17a', align: Label.HorizontalAlign.LEFT, w: 400 });
             head.node.setPosition(-480 / 2 + 14 + 200, h / 2 - 14 - 22, 0);
             const close = this.closeButton(panel);
             close.setPosition(480 / 2 - 14 - 22, h / 2 - 14 - 22, 0);
@@ -586,9 +613,9 @@ export class GameController extends Component {
                 const isp = icon.addComponent(Sprite);
                 isp.sizeMode = Sprite.SizeMode.CUSTOM;
                 isp.trim = false;
-                const name = mkLabel('Name', row, hero.name, { size: 22, align: Label.HorizontalAlign.LEFT, w: 270 });
+                const name = mkLabel('Name', row, hero.name + ' · ' + hero.title, { size: 20, color: '#ffc17a', align: Label.HorizontalAlign.LEFT, w: 270 });
                 name.node.setPosition(-226 + 8 + 64 + 10 + 135, rowH / 2 - 8 - 14, 0);
-                const stats = mkLabel('Stats', row, '攻击 ' + hero.atk + ' · 间隔 ' + hero.interval + ' 秒 · 射程 ' + hero.range + ' · ' + hero.trait, { size: 13, color: '#ffe9c8', bold: false, align: Label.HorizontalAlign.LEFT, w: 270, wrap: true, lh: 16 });
+                const stats = mkLabel('Stats', row, hero.trait + '\n' + hero.ultimate.name + ' · ' + hero.ultimate.text + ' · ' + hero.ultimate.cd + '秒', { size: 13, color: '#ffe9c8', bold: false, align: Label.HorizontalAlign.LEFT, w: 270, wrap: true, lh: 16 });
                 ui(stats.node).setAnchorPoint(0.5, 1);
                 stats.node.setPosition(-226 + 8 + 64 + 10 + 135, rowH / 2 - 8 - 28 - 2, 0);
                 const recipe = mkNode('Recipe', row, 270, 24);
@@ -699,13 +726,15 @@ export class GameController extends Component {
         // 暂停
         {
             const m = this.mask('PausePanel');
-            const h = 300;
+            const h = 370;
             const panel = this.panelBox(m, 400, h);
             mkLabel('Title', panel, '暂停', { size: 28 }).node.setPosition(0, h / 2 - 14 - 20, 0);
             const resume = this.bigButton(panel, 'Resume', '继续');
             resume.setPosition(0, h / 2 - 14 - 40 - 14 - 32, 0);
             const restart = this.bigButton(panel, 'Restart', '重新开始', true);
             restart.setPosition(0, h / 2 - 14 - 40 - 14 - 64 - 14 - 32, 0);
+            P.pauseHome = this.smallButton(panel, 'ReturnHome', '结束并返回', 240, 48, '#645569', '#403346', '#fff1d6', 20);
+            P.pauseHome.setPosition(0, -76, 0);
             P.pauseMeta = mkLabel('Meta', panel, '', { size: 16, color: '#ffe9c8', bold: false });
             P.pauseMeta.node.setPosition(0, -h / 2 + 14 + 12, 0);
             P.pause = m; P.resume = resume; P.restart = restart;
@@ -722,44 +751,346 @@ export class GameController extends Component {
             P.endReason.node.setPosition(0, h / 2 - 14 - 64 - 16, 0);
             P.endStats = mkLabel('Stats', panel, '', { size: 18, color: '#ffe9c8', bold: false, w: 370, wrap: true, lh: 28 });
             P.endStats.node.setPosition(0, h / 2 - 14 - 64 - 36 - 50, 0);
-            const again = this.bigButton(panel, 'Again', '再来一局');
-            again.setPosition(0, -h / 2 + 14 + 32, 0);
+            const again = this.smallButton(panel, 'Again', '再来一局', 170, 52, '#ffd173', '#f4ad32', '#402816', 22);
+            again.setPosition(91, -h / 2 + 14 + 26, 0);
+            P.endHome = this.smallButton(panel, 'ReturnHome', '返回主界面', 170, 52, '#645569', '#403346', '#fff1d6', 20);
+            P.endHome.setPosition(-91, again.position.y, 0);
             P.end = m; P.again = again;
-        }
-
-        // 开始
-        {
-            const m = this.mask('StartPanel');
-            const h = 470;
-            const panel = this.panelBox(m, 400, h);
-            mkLabel('Title', panel, '肉鸽塔防', { size: 48, color: '#ffe066', outline: '#8a5a00', outlineW: 3 }).node.setPosition(0, h / 2 - 14 - 32, 0);
-            const rules = mkLabel('Rules', panel,
-                '本包已内置新的小兵和英雄形象（草案）。\n' +
-                '花金币召唤小兵，3 个相同小兵合成更高品质；不同小兵可在「神话」合成英雄。\n' +
-                '守住 30 波，存活怪物超过上限或 Boss 倒计时结束则失败。\n' +
-                '击杀小怪获得经验，升级后可 3 选 1 获得 buff（含“随机装备”）。',
-                { size: 17, color: '#ffe9c8', bold: false, w: 360, wrap: true, lh: 27 });
-            ui(rules.node).setAnchorPoint(0.5, 1);
-            rules.node.setPosition(0, h / 2 - 14 - 64 - 6, 0);
-            const prov = mkLabel('Prov', panel, '经验数值与升级规则细节为暂定', { size: 13, color: '#ffd8a0', bold: false });
-            prov.node.setPosition(0, h / 2 - 14 - 64 - 6 - 27 * 6 - 10, 0);
-            this.startProv = prov.node; this.startRules = rules.node;
-            P.startMeta = mkLabel('Meta', panel, this.metaText(), { size: 16, color: '#ffe9c8', bold: false });
-            P.startMeta.node.setPosition(0, -h / 2 + 14 + 64 + 14 + 12 + 14, 0);
-            const start = this.bigButton(panel, 'Start', '开始游戏');
-            start.setPosition(0, -h / 2 + 14 + 32, 0);
-            m.active = true;
-            P.start = m; P.startBtn = start;
-            // 规则文字换行数随字体变化，「暂定」说明始终放在规则文字下方
-            this.scheduleOnce(() => this.placeStartProv(), 0);
         }
     }
 
-    private placeStartProv() {
-        if (!this.startProv || !this.startRules) return;
-        const rh = ui(this.startRules).height;
-        const top = this.startRules.position.y;
-        this.startProv.setPosition(0, top - rh - 6 - 9, 0);
+    private buildHome() {
+        const home = this.home = mkNode('Home', this.hud);
+        const backdrop = mkNode('HomeBackdrop', home);
+        new Pen(backdrop.addComponent(Graphics)).rectFill(0, 0, L.W, L.H, hex('#142632'));
+        this.homeBackground = mkNode('OutpostArt', home, L.W, L.H).addComponent(Sprite);
+        this.homeBackground.sizeMode = Sprite.SizeMode.CUSTOM;
+        const p = new Pen(mkNode('HomeChrome', home).addComponent(Graphics));
+
+        p.rrFillStroke(336, 30, 177, 40, 15, rgba(15, 30, 42, 0.9), hex('#789fa5'), 1.3);
+        p.poly([[358, 41], [367, 50], [358, 59], [349, 50]], hex('#9ed8d5'));
+        this.homePoints = mkLabel('TrainingPoints', home, this.homePointsText(), { size: 16, color: '#ebf6f2' });
+        placeCenter(this.homePoints.node, 430, 50);
+
+        const title = mkLabel('HomeTitle', home, '肉鸽塔防', {
+            size: 66, color: '#fff1cd', outline: '#172a3a', outlineW: 4,
+        });
+        placeCenter(title.node, 270, 176);
+        p.rrFillStroke(203, 234, 134, 32, 12, rgba(17, 34, 48, 0.86), hex('#89acba'), 1.4);
+        this.guideText(home, C.rules.totalWaves + ' 波防守', 270, 250, 16, '#d4e9e9');
+
+        const units = [
+            { id: 'w_bow', x: 154, y: 559, size: 83 },
+            { id: 'b_hammer', x: 269, y: 576, size: 111 },
+            { id: 'p_frost', x: 386, y: 547, size: 87 },
+        ];
+        for (const unit of units) {
+            const footY = unit.y + unit.size / 2 - 2;
+            p.ellipseFill(unit.x, footY, unit.size * 0.36, 7, rgba(22, 47, 64, 0.29));
+            this.addGuidePortrait(home, unit.id, unit.x, unit.y, unit.size);
+        }
+
+        const assault = { x: 132, y: 749, w: 276, h: 77 };
+        p.rrFill(assault.x, assault.y + 7, assault.w, assault.h, 21, hex('#352931'));
+        p.rrFillStroke(assault.x, assault.y, assault.w, assault.h, 21, hex('#bf863d'), hex('#4b3333'), 3);
+        p.rrFill(assault.x + 6, assault.y + 5, assault.w - 12, assault.h - 15, 16, hex('#edbc65'));
+        p.line(assault.x + 24, assault.y + 10, assault.x + assault.w - 24, assault.y + 10, hex('#ffe0a5'), 1.8);
+        this.guideText(home, '突击', 263, assault.y + 36, 34, '#332731');
+        p.poly([[329, 777], [342, 785], [329, 793]], hex('#69472d'));
+        this.homeActions.push({ id: 'assault', rect: assault });
+
+        p.rectFill(0, 861, L.W, 99, hex('#12252f'));
+        p.line(0, 862, L.W, 862, hex('#7f9ea6'), 1.8);
+        const store = { x: 22, y: 872, w: 241, h: 68 };
+        const roster = { x: 277, y: 872, w: 241, h: 68 };
+        p.rrFillStroke(store.x, store.y, store.w, store.h, 13, hex('#172d37'), hex('#324b56'), 1.3);
+        p.rrFillStroke(roster.x, roster.y, roster.w, roster.h, 13, hex('#264653'), hex('#79a8a9'), 1.5);
+        p.rrFillStroke(64, 897, 33, 19, 4, hex('#324653'), hex('#6e8184'), 1.4);
+        p.poly([[62, 897], [68, 887], [93, 887], [99, 897]], hex('#526a73'), hex('#7a9092'), 1.2);
+        this.guideText(home, '商店', 147, 900, 20, '#9bafb0');
+        this.guideText(home, '未开放', 147, 922, 11, '#81959a');
+        this.addGuidePortrait(home, 'w_axe', 331, 904, 44);
+        this.guideText(home, '兵种', 418, 906, 23);
+        this.homeActions.push({ id: 'openGuide', rect: roster });
+    }
+
+    private homePointsText(): string {
+        return '养成点 ' + (this.meta.points || 0);
+    }
+
+    // ---------- 局外小兵图鉴 ----------
+    private guideText(parent: Node, text: string, x: number, y: number, size: number, color = '#f5ecdb', width?: number) {
+        const label = mkLabel('GuideText', parent, text, {
+            size, color, w: width, wrap: width !== undefined, lh: Math.round(size * 1.24),
+            align: width === undefined ? Label.HorizontalAlign.CENTER : Label.HorizontalAlign.LEFT,
+        });
+        placeCenter(label.node, width === undefined ? x : x + width / 2, y);
+    }
+
+    private guideButton(parent: Node, p: Pen, actions: MenuAction[], id: string, text: string, rect: Rect,
+        selected = false, enabled = true) {
+        const { x, y, w, h } = rect;
+        p.rrFillStroke(x, y, w, h, 9, hex(selected ? '#d5b680' : '#20363e'),
+            hex(selected ? '#f3d9a9' : '#426069'), 1.5);
+        this.guideText(parent, text, x + w / 2, y + h / 2, 18, selected ? '#1a282a' : enabled ? '#e8e6d9' : '#637c80');
+        if (enabled) actions.push({ id, rect });
+    }
+
+    private addGuidePortrait(parent: Node, id: string, x: number, y: number, size: number) {
+        const node = mkNode('Portrait_' + id, parent, size, size);
+        const sprite = node.addComponent(Sprite);
+        sprite.sizeMode = Sprite.SizeMode.CUSTOM;
+        sprite.trim = false;
+        placeCenter(node, x, y);
+        const portrait = { sprite, id, size };
+        this.guidePortraits.push(portrait);
+        this.setGuidePortrait(portrait);
+    }
+
+    private setGuidePortrait({ sprite, id, size }: GuidePortrait) {
+        const frame = this.frames[id];
+        if (!frame) return;
+        sprite.spriteFrame = frame;
+        const fit = size / Math.max(frame.originalSize.width, frame.originalSize.height);
+        ui(sprite.node).setContentSize(frame.originalSize.width * fit, frame.originalSize.height * fit);
+    }
+
+    private clearGuideLayer(layer: Node) {
+        this.guidePortraits = this.guidePortraits.filter(portrait => portrait.sprite.node.parent !== layer);
+        for (const child of layer.children.slice()) {
+            child.removeFromParent();
+            child.destroy();
+        }
+    }
+
+    private buildMinionGuide() {
+        const guide = this.guide = mkNode('MinionGuide', this.hud);
+        const p = new Pen(guide.addComponent(Graphics));
+        p.rectFill(0, 0, L.W, L.H, hex('#101d25'));
+        p.rectFill(0, 0, L.W, 91, hex('#1b2c34'));
+        p.line(24, 87, 516, 87, hex('#59757b'), 1.4);
+        this.guideText(guide, '兵种', 270, 28, 26);
+        p.rectFill(0, 898, L.W, 62, hex('#1b2c34'));
+        p.line(22, 898, 518, 898, hex('#59757b'), 1.4);
+        this.guideRoster = mkNode('GuideRoster', guide);
+        this.guideSpotlight = mkNode('GuideSpotlight', guide);
+        this.guideDetail = mkNode('GuideDetail', guide);
+        this.guideDetail.active = false;
+        this.renderGuideRoster();
+        this.renderGuideSpotlight();
+        guide.active = false;
+    }
+
+    private renderGuideRoster() {
+        const layer = this.guideRoster;
+        this.clearGuideLayer(layer);
+        this.guideListActions.length = 0;
+        const p = new Pen(mkNode('RosterSurface', layer).addComponent(Graphics));
+        const isHero = this.guideGroup === 'heroes';
+        this.guideButton(layer, p, this.guideListActions, 'minions', '小兵', { x: 22, y: 53, w: 241, h: 34 }, !isHero);
+        this.guideButton(layer, p, this.guideListActions, 'heroes', '传奇英雄', { x: 277, y: 53, w: 241, h: 34 }, isHero);
+        this.guideButton(layer, p, this.guideListActions, 'back', '‹  返回', { x: 22, y: 907, w: 105, h: 39 });
+        const defs = isHero ? C.heroes : MINION_GUIDE.map(entry => R.MINION[entry.id]);
+        for (const [i, def] of defs.entries()) {
+            const accent = QUALITY_COLOR[def.quality];
+            const row = Math.floor(i / 3), col = i % 3;
+            const rect = { x: 22 + col * 170, y: isHero ? 384 + row * 213 : 374 + row * 135, w: 156, h: isHero ? 186 : 105 };
+            if (col === 0 && (!isHero || row === 0)) {
+                this.guideText(layer, C.qualityNames[def.quality], 24, rect.y - 15, 17, accent, 68);
+                p.line(90, rect.y - 15, 516, rect.y - 15, hex(accent, 0.35), 1);
+            }
+            p.rrFill(rect.x, rect.y + 4, rect.w, rect.h, 12, hex('#0a141a'));
+            p.rrFillStroke(rect.x, rect.y, rect.w, rect.h, 12, hex('#1a303a'), hex(accent, 0.52), 1.2);
+            p.rrFill(rect.x + 2, rect.y + 2, rect.w - 4, isHero ? 129 : 73, 10, hex(accent, isHero ? 0.12 : 0.065));
+            p.ellipseFill(rect.x + 78, rect.y + (isHero ? 120 : 68), isHero ? 41 : 24, 4.5, hex('#0b171c', 0.6));
+            this.addGuidePortrait(layer, def.id, rect.x + 78, rect.y + (isHero ? 67 : 38), isHero ? 108 : 64);
+            this.guideText(layer, def.name, rect.x + 78, rect.y + (isHero ? 148 : 87), isHero ? 22 : 18);
+            if (isHero) this.guideText(layer, def.title, rect.x + 78, rect.y + 172, 13, '#e5bc96');
+            this.guideListActions.push({ id: 'unit:' + i, rect });
+        }
+    }
+
+    private renderGuideSpotlight() {
+        const layer = this.guideSpotlight;
+        this.clearGuideLayer(layer);
+        const isHero = this.guideGroup === 'heroes';
+        const entry = MINION_GUIDE[this.guideIndex];
+        const def = isHero ? C.heroes[this.guideIndex] : R.MINION[entry.id];
+        const accent = QUALITY_COLOR[def.quality];
+        const p = new Pen(mkNode('SpotlightSurface', layer).addComponent(Graphics));
+        p.rrFillStroke(22, 107, 496, 215, 17, hex(isHero ? '#302834' : '#25414b'), hex(isHero ? '#9d6954' : '#496c73'), 1.6);
+        p.poly([[257, 109], [499, 109], [516, 129], [516, 300], [301, 319], [342, 247]], hex(isHero ? '#493638' : '#304f58'));
+        p.circleStroke(389, 210, 74, hex(accent, 0.28), 1.2);
+        p.circleStroke(389, 210, 62, hex(accent, 0.16), 1);
+        p.ellipseFill(389, 274, 57, 13, hex('#122934'));
+        p.ellipseFill(389, 271, 55, 11, hex('#4a6870'));
+        const card = this.guideListActions.find(action => action.id === 'unit:' + this.guideIndex)!.rect;
+        p.rrStroke(card.x, card.y, card.w, card.h, 12, hex(accent), 2.6);
+        this.addGuidePortrait(layer, def.id, 389, 195, isHero ? 136 : 124);
+        this.guideText(layer, C.qualityNames[def.quality], 45, 149, 18, accent, 205);
+        this.guideText(layer, def.name, 44, 193, 42, '#f5ecdb', 225);
+        const traits = isHero ? [def.title, def.damageType === 'magic' ? '魔法' : '物理'] : [entry.race, entry.range, entry.damage];
+        this.guideText(layer, traits.join('  ·  '), 45, 236, 16, isHero ? '#e5bc96' : '#c4d9d7', 235);
+        const detail = GUIDE_DETAIL_RECT;
+        p.rrFillStroke(detail.x, detail.y, detail.w, detail.h, 8, hex('#152e38'), hex('#61828a'), 1.3);
+        this.guideText(layer, '查看详情', 109, 282, 16);
+    }
+
+    private renderGuideDetail() {
+        const layer = this.guideDetail;
+        this.clearGuideLayer(layer);
+        this.guideDetailActions.length = 0;
+        const isHero = this.guideGroup === 'heroes';
+        const entry = MINION_GUIDE[this.guideIndex];
+        const def = isHero ? C.heroes[this.guideIndex] : R.MINION[entry.id];
+        const accent = QUALITY_COLOR[def.quality];
+        const level = GUIDE_LEVELS[this.guideLevel];
+        const p = new Pen(mkNode('DetailSurface', layer).addComponent(Graphics));
+        p.rectFill(0, 0, L.W, L.H, rgba(5, 11, 16, 0.81));
+        p.rrFill(29, 115, 482, 733, 23, hex('#08141a'));
+        p.rrFillStroke(29, 106, 482, 733, 23, hex(isHero ? '#251f2b' : '#172d37'), hex(isHero ? '#b7805c' : '#678185'), 2);
+        p.rrFill(45, 122, 450, 219, 18, hex(isHero ? '#3d2e36' : '#243f4a'));
+        p.circleStroke(270, 196, 59, hex(accent, 0.49), 1.3);
+        p.ellipseFill(270, 243, 39, 7, hex('#142932'));
+        this.addGuidePortrait(layer, def.id, 270, 186, isHero ? 122 : 111);
+        this.guideButton(layer, p, this.guideDetailActions, 'close', '×', { x: 451, y: 135, w: 35, h: 35 });
+        this.guideText(layer, def.name, 270, 270, 30);
+        const traits = isHero ? [def.title, def.damageType === 'magic' ? '魔法' : '物理'] : [entry.range, entry.race, entry.damage];
+        this.guideText(layer, [C.qualityNames[def.quality], ...traits].join('  ·  '), 270, 312, 17, accent);
+        if (isHero) {
+            this.drawGuideHero(p, def, accent);
+            return;
+        }
+        this.guideButton(layer, p, this.guideDetailActions, 'base', '基础能力', { x: 49, y: 354, w: 215, h: 40 }, this.guidePage === 'base');
+        this.guideButton(layer, p, this.guideDetailActions, 'growth', '等级成长', { x: 276, y: 354, w: 215, h: 40 }, this.guidePage === 'growth');
+
+        if (this.guidePage === 'base') this.drawGuideBase(p, entry, level, accent);
+        else this.drawGuideGrowth(p, entry, level, accent);
+
+        p.line(52, 746, 488, 746, hex('#3d5962'), 1);
+        this.guideText(layer, '预览等级', 210, 781, 17, '#adc4c4');
+        this.guideText(layer, 'Lv.' + level + ' / 15', 315, 781, 21, '#f4d9a4');
+        this.guideButton(layer, p, this.guideDetailActions, 'prev', '−', { x: 55, y: 759, w: 60, h: 42 }, false, this.guideLevel > 0);
+        this.guideButton(layer, p, this.guideDetailActions, 'next', '+', { x: 425, y: 759, w: 60, h: 42 }, false, this.guideLevel < GUIDE_LEVELS.length - 1);
+    }
+
+    private drawGuideHero(p: Pen, hero: any, accent: string) {
+        const layer = this.guideDetail;
+        const stats = [['攻击力', String(hero.atk)], ['攻击速度', (1 / hero.interval).toFixed(2) + ' 次/秒'], ['射程', hero.range + ' 格']];
+        for (const [i, [name, value]] of stats.entries()) {
+            const x = 49 + i * 151;
+            p.rrFill(x, 356, 140, 66, 9, hex('#3b303c'));
+            this.guideText(layer, name, x + 12, 373, 14, '#d5c0b7', 116);
+            this.guideText(layer, value, x + 12, 400, 19, '#f3d7b0', 120);
+        }
+        p.rrFill(49, 437, 442, 60, 10, hex('#3b303c'));
+        this.guideText(layer, '常驻能力', 64, 454, 13, '#d5c0b7', 120);
+        this.guideText(layer, hero.trait, 64, 476, 17, '#f5ecdb', 405);
+        p.rrFillStroke(49, 509, 442, 82, 10, hex('#432f36'), hex(accent, 0.6), 1.4);
+        this.guideText(layer, '大招 · ' + hero.ultimate.name, 64, 532, 20, accent, 275);
+        this.guideText(layer, '冷却 ' + hero.ultimate.cd + ' 秒', 428, 532, 15, '#f7c98e');
+        this.guideText(layer, hero.ultimate.text, 64, 565, 16, '#f5ecdb', 406);
+
+        this.guideText(layer, '合成配方', 52, 622, 18, '#f3d7b0', 115);
+        this.guideText(layer, '战斗中合成', 438, 622, 14, '#cbb2ab');
+        const materials = Object.entries(hero.recipe) as [string, number][];
+        for (const [i, [id, count]] of materials.entries()) {
+            const unit = R.MINION[id];
+            const color = QUALITY_COLOR[unit.quality];
+            const x = 49 + i * 151;
+            p.rrFillStroke(x, 642, 140, 150, 10, hex('#362e38'), hex(color, 0.65), 1.2);
+            this.addGuidePortrait(layer, id, x + 70, 696, 76);
+            this.guideText(layer, unit.name + ' ×' + count, x + 70, 750, 17);
+            this.guideText(layer, C.qualityNames[unit.quality], x + 70, 775, 13, color);
+        }
+    }
+
+    private drawGuideBase(p: Pen, entry: GuideEntry, level: number, accent: string) {
+        const layer = this.guideDetail;
+        const def = R.MINION[entry.id];
+        const stats = guideStats(def.atk, def.interval, level);
+        const blocks = [['攻击力', String(+stats.attack.toFixed(1))], ['攻击速度', stats.speed.toFixed(2) + ' 次/秒']];
+        for (const [i, [name, value]] of blocks.entries()) {
+            const x = 49 + i * 227;
+            p.rrFill(x, 410, 215, 70, 10, hex('#29444e'));
+            this.guideText(layer, name, x + 16, 427, 14, '#c2d3d3', 170);
+            this.guideText(layer, value, x + 16, 454, 22, '#f0d4a5', 178);
+        }
+        for (const [i, ability] of entry.abilities.entries()) {
+            const y = 493 + i * 76;
+            const unlocked = level >= ability.level;
+            p.rrFill(49, y, 442, 69, 10, hex(unlocked ? '#243d47' : '#1e333d'));
+            p.rrFill(60, y + 12, 40, 40, 9, hex(accent, unlocked ? 0.26 : 0.12));
+            this.guideText(layer, ability.name.charAt(0), 80, y + 32, 21, accent);
+            this.guideText(layer, ability.name, 114, y + 18, 18, '#f5ecdb', 215);
+            this.guideText(layer, unlocked ? '已解锁' : 'Lv.' + ability.level + ' 解锁', 439, y + 18, 13, unlocked ? accent : '#b5bbb7');
+            const text = (level >= 12 ? ability.at12 : undefined)
+                ?? (level >= 6 ? ability.at6 : undefined) ?? ability.text;
+            this.guideText(layer, text, 114, y + 46, 14, unlocked ? '#d6e2df' : '#a9babd', 355);
+        }
+    }
+
+    private drawGuideGrowth(p: Pen, entry: GuideEntry, level: number, accent: string) {
+        const milestones = [
+            [3, '攻击力 +10%'], [6, entry.level6], [9, '攻击速度 +10%'],
+            [12, entry.level12], [15, '攻击力与攻击速度各 +10%'],
+        ] as const;
+        for (const [i, [at, text]] of milestones.entries()) {
+            const layer = this.guideDetail;
+            const y = 411 + i * 63;
+            const unlocked = at <= level;
+            p.rrFill(49, y, 442, 54, 9, hex(unlocked ? '#2a4651' : '#203842'));
+            p.rrFill(57, y + 7, 62, 40, 7, hex(accent, unlocked ? 0.24 : 0.12));
+            this.guideText(layer, 'Lv.' + at, 88, y + 27, 17, unlocked ? accent : '#a6b8bc');
+            this.guideText(layer, text, 132, y + 27, 16, '#e3e7dd', 272);
+            this.guideText(layer, unlocked ? '已解锁' : '未解锁', 446, y + 27, 13, unlocked ? accent : '#a7b8bb');
+        }
+    }
+
+    private guideActionAt(point: { x: number; y: number }): string | null {
+        const actions = this.guideDetail.active ? this.guideDetailActions : this.guideListActions;
+        const action = actions.find(item => inRect(point, item.rect));
+        if (!action && !this.guideDetail.active && inRect(point, GUIDE_DETAIL_RECT)) return 'guide:open';
+        return action ? 'guide:' + action.id : null;
+    }
+
+    private handleGuideAction(action: string) {
+        if (action === 'back') {
+            this.guide.active = false;
+            this.guideArmedIndex = null;
+            this.home.active = true;
+            return;
+        }
+        if (action === 'close') { this.guideDetail.active = false; return; }
+        if (action === 'minions' || action === 'heroes') {
+            if (this.guideGroup === action) return;
+            this.guideGroup = action;
+            this.guideIndex = 0;
+            this.guideArmedIndex = null;
+            this.renderGuideRoster();
+            this.renderGuideSpotlight();
+            return;
+        }
+        if (action.startsWith('unit:')) {
+            const index = Number(action.slice(5));
+            if (this.guideArmedIndex !== index) {
+                this.guideArmedIndex = index;
+                this.guideIndex = index;
+                this.renderGuideSpotlight();
+                return;
+            }
+        }
+        if (action === 'open' || action.startsWith('unit:')) {
+            this.guidePage = 'base';
+            this.guideLevel = 0;
+            this.guideDetail.active = true;
+        } else if (action === 'base' || action === 'growth') {
+            this.guidePage = action;
+        } else {
+            const step = action === 'next' ? 1 : -1;
+            this.guideLevel = Math.max(0, Math.min(GUIDE_LEVELS.length - 1, this.guideLevel + step));
+        }
+        this.renderGuideDetail();
     }
 
     private metaText() {
@@ -984,6 +1315,12 @@ export class GameController extends Component {
         // 金色光环表示英雄
         p.ellipseStroke(x, y + 19 * s, 19 * s, 6 * s, rgba(255, 215, 90, 0.9 * alpha / 255), 2.5 * s);
         this.putUnitImage(this.unitPool, hero.heroId, x, y + 20 * s, 46 * s, 46 * s, alpha);
+        if (!ghost) {
+            const cd = R.HERO[hero.heroId].ultimate.cd;
+            const progress = Math.max(0, Math.min(1, 1 - ((hero.ultReadyAt ?? this.state.time + cd) - this.state.time) / cd));
+            p.rrFill(x - 14 * s, y + 24 * s, 28 * s, 3.5 * s, 1.5, hex('#402938', alpha / 255));
+            if (progress > 0) p.rrFill(x - 14 * s, y + 24 * s, 28 * s * progress, 3.5 * s, 1.5, hex(progress === 1 ? '#fff3a8' : QUALITY_COLOR.orange, alpha / 255));
+        }
         // 装备标记
         hero.equips.forEach((it: any, i: number) => {
             p.rrFillStroke(x - 24 * s + i * 36 * s, y + 8 * s, 12 * s, 12 * s, 3 * s, hex(it.tier === 'high' ? '#ffb347' : '#cfe8ff'), hex('#3b2430'), 1.4 * s);
@@ -993,7 +1330,6 @@ export class GameController extends Component {
             lb.node.setPosition(X(x - 18 * s + i * 36 * s), Y(y + 14.5 * s), 0);
         });
         if (hero.silence > 0) this.drawSilence(p, x, y, s * 1.1);
-        void ghost;
     }
 
     // =====================================================================
@@ -1089,6 +1425,7 @@ export class GameController extends Component {
         const hw = Math.max(0, w * m.hp / m.maxHp);
         if (hw > 0.5) p.rrFill(x - w / 2, yy, hw, 5, Math.min(2, hw / 2), hex(m.type === 'boss' ? '#ff4d6d' : m.type === 'elite' ? '#ffb347' : '#7CFC6A'));
         if (m.slowT > 0) this.mlabel('❄', x + w / 2 + 7, yy + 1, 11, '#bff3ff', 1, false);
+        if (m.stunUntil > this.state.time) this.mlabel('晕', x - w / 2 - 7, yy + 1, 11, '#ffd888', 1, false);
         if (m.type === 'boss' || m.type === 'elite') {
             const label = m.type === 'boss' ? m.name : '精英野怪';
             this.mlabel(label, x, yy - 10, 13, '#ffffff');
@@ -1105,6 +1442,32 @@ export class GameController extends Component {
         g.clear();
         const p = new Pen(g);
         this.resetPool(this.floatLabels);
+        for (const field of s.heroEffects) {
+            if (field.kind === 'fire') {
+                const radius = field.radius * L.cell;
+                p.circleFill(field.x, field.y, radius, hex('#ff7842', 0.17));
+                p.circleStroke(field.x, field.y, radius, hex('#ffc077', 0.67), 1.8);
+            } else if (field.kind === 'frost') {
+                const reach = field.radius * L.cell;
+                for (const segment of R.PATH.segs) {
+                    const repeat = Math.floor((field.dist - reach - segment.start) / R.PATH.total);
+                    const start = segment.start + repeat * R.PATH.total;
+                    for (const offset of [start, start + R.PATH.total]) {
+                        const a = Math.max(offset, field.dist - reach), b = Math.min(offset + segment.len, field.dist + reach);
+                        if (b <= a) continue;
+                        const dx = (segment.b[0] - segment.a[0]) / segment.len;
+                        const dy = (segment.b[1] - segment.a[1]) / segment.len;
+                        const [x, y] = segment.a;
+                        p.line(x + dx * (a - offset), y + dy * (a - offset), x + dx * (b - offset), y + dy * (b - offset), hex('#9feaff', 0.55), 12);
+                    }
+                }
+            } else if (field.kind === 'ride') {
+                const pos = R.pathPos(field.dist);
+                p.ellipseFill(pos.x, pos.y, 16, 9, hex('#c89aff', 0.82));
+                p.poly([[pos.x - 7, pos.y - 2], [pos.x + 2, pos.y - 10], [pos.x + 1, pos.y - 3], [pos.x + 8, pos.y - 3],
+                    [pos.x - 2, pos.y + 7], [pos.x, pos.y]], hex('#fff0c2'));
+            }
+        }
         for (const pr of s.projectiles) {
             const t = pr.t / pr.dur;
             const tx = pr.tx2 != null ? pr.tx2 : pr.x0, ty = pr.ty2 != null ? pr.ty2 : pr.y0;
@@ -1127,6 +1490,11 @@ export class GameController extends Component {
                 p.circleStroke(e.x, e.y, 20 + (1 - e.t / 0.5) * 30, rgba(190, 130, 255, Math.min(1, e.t / 0.5)), 3);
             } else if (e.kind === 'silence') {
                 // 原版只记录该效果，没有绘制
+            } else if (e.kind === 'heroArrow' || e.kind === 'heroLink') {
+                p.line(e.x, e.y, e.x2, e.y2, hex(e.kind === 'heroArrow' ? '#ffffc4' : '#fdbc78', Math.min(1, a)), e.kind === 'heroArrow' ? 4.5 : 2.5);
+            } else if (e.kind === 'heroImpact' || e.kind === 'heroEmber') {
+                const fade = Math.min(1, e.t / (e.kind === 'heroImpact' ? 0.55 : 0.35));
+                p.circleStroke(e.x, e.y, e.radius * (1 - 0.4 * fade), hex('#ffc477', fade), 3);
             }
         }
         for (const f of s.floats) {
@@ -1315,7 +1683,7 @@ export class GameController extends Component {
             if (c.units.length === 3 && d.quality === TOP_QUALITY) info += ' · 最高品质不能再合成';
         } else {
             const d = R.HERO[c.heroId];
-            info = d.name + '（英雄，不能出售）';
+            info = d.name + ' · 传奇 · ' + d.ultimate.name;
             if (c.equips.length === 0) chips.push({ text: '未装备', high: false, k: -1 });
             c.equips.forEach((it: any, k: number) => chips.push({ text: R.itemName(it) + ' ✕', high: it.tier === 'high', k }));
         }
@@ -1410,7 +1778,7 @@ export class GameController extends Component {
 
     private modalOpen(): boolean {
         const P = this.panels;
-        return P.start.active || P.pause.active || P.end.active || P.buff.active || P.myth.active;
+        return this.home.active || this.guide.active || P.pause.active || P.end.active || P.buff.active || P.myth.active;
     }
 
     // ---------- 神话 ----------
@@ -1426,17 +1794,18 @@ export class GameController extends Component {
                 const k = Math.min(60 / ow, 60 / oh);
                 ui(row.icon.node).setContentSize(ow * k, oh * k);
             }
-            row.recipe.removeAllChildren();
+            for (const chip of row.recipe.children.slice()) {
+                chip.removeFromParent();
+                chip.destroy();
+            }
             const st = R.recipeStatus(s, h.id);
             const entries = Object.entries(h.recipe) as [string, number][];
-            const widths = entries.map(([id, n]) => (R.MINION[id].name.length + 1 + (Math.min(counts[id] || 0, n) + '/' + n).length) * 14 + 14);
-            const totalW = widths.reduce((a, b) => a + b, 0) + 6 * (entries.length - 1);
             let x = -270 / 2;
             // 配方靠左
-            entries.forEach(([id, n], idx) => {
+            entries.forEach(([id, n]) => {
                 const have = counts[id] || 0;
                 const ok = have >= n;
-                const cw = widths[idx];
+                const cw = 82;
                 const chip = mkNode('R', row.recipe, cw, 22);
                 chip.setPosition(x + cw / 2, 0, 0);
                 const cg = chip.addComponent(Graphics);
@@ -1445,7 +1814,6 @@ export class GameController extends Component {
                 mkLabel('T', chip, R.MINION[id].name + ' ' + Math.min(have, n) + '/' + n, { size: 14, color: ok ? '#c8ffbf' : '#ffb0b0', bold: false });
                 x += cw + 6;
             });
-            void totalW;
             const enabled = st.ok && s.status === 'playing';
             const bg: Graphics = row.bg;
             bg.clear();
@@ -1570,7 +1938,10 @@ export class GameController extends Component {
         P.buff.active = false;
         P.myth.active = false;
         P.bag.active = false;
+        P.ghost.active = false;
+        this.hideToast();
         this.mythOpen = false; this.bagOpen = false;
+        this.ptr = null; this.bdrag = null; this.bagSel = null;
         this.state.selected = null;
         this.view.dragFrom = null; this.view.dragPos = null; this.view.dropTarget = null;
     }
@@ -1605,11 +1976,20 @@ export class GameController extends Component {
         this.touchUI = null;
 
         // 模态面板
-        if (P.start.active) { if (inRect(p, this.nodeRect(P.startBtn))) this.touchUI = 'start'; return; }
-        if (P.end.active) { if (inRect(p, this.nodeRect(P.again))) this.touchUI = 'again'; return; }
+        if (this.guide.active) { this.touchUI = this.guideActionAt(p); return; }
+        if (this.home.active) {
+            this.touchUI = this.homeActions.find(action => inRect(p, action.rect))?.id ?? null;
+            return;
+        }
+        if (P.end.active) {
+            if (inRect(p, this.nodeRect(P.again))) this.touchUI = 'again';
+            else if (inRect(p, this.nodeRect(P.endHome))) this.touchUI = 'returnHome';
+            return;
+        }
         if (P.pause.active) {
             if (inRect(p, this.nodeRect(P.resume))) this.touchUI = 'resume';
             else if (inRect(p, this.nodeRect(P.restart))) this.touchUI = 'restart';
+            else if (inRect(p, this.nodeRect(P.pauseHome))) this.touchUI = 'returnHome';
             return;
         }
         if (P.buff.active) {
@@ -1695,6 +2075,18 @@ export class GameController extends Component {
         const p = this.stagePoint(ev);
         const s = this.state;
         const P = this.panels;
+        if (this.guide.active) {
+            const action = this.touchUI;
+            this.touchUI = null;
+            if (action && action === this.guideActionAt(p)) this.handleGuideAction(action.slice(6));
+            return;
+        }
+        if (this.home.active) {
+            const action = this.touchUI;
+            this.touchUI = null;
+            if (action && this.homeActions.some(item => item.id === action && inRect(p, item.rect))) this.handleUI(action);
+            return;
+        }
         if (this.bdrag) {
             const d = this.bdrag; this.bdrag = null;
             P.ghost.active = false;
@@ -1760,7 +2152,26 @@ export class GameController extends Component {
     private handleUI(a: string) {
         const s = this.state;
         const P = this.panels;
-        if (a === 'start') { this.started = true; P.start.active = false; return; }
+        if (a === 'assault') {
+            this.newGame();
+            this.home.active = false;
+            this.started = true;
+            return;
+        }
+        if (a === 'openGuide') {
+            this.home.active = false;
+            this.guide.active = true;
+            this.guideArmedIndex = null;
+            return;
+        }
+        if (a === 'returnHome') {
+            this.finishIfNeeded();
+            this.newGame();
+            this.started = false;
+            setText(this.homePoints, this.homePointsText());
+            this.home.active = true;
+            return;
+        }
         if (a === 'again') { this.newGame(); return; }
         if (a === 'resume') { this.paused = false; P.pause.active = false; return; }
         if (a === 'restart') { this.finishIfNeeded(); this.newGame(); return; }
@@ -1846,7 +2257,7 @@ export class GameController extends Component {
     //  主循环
     // =====================================================================
     update(dt: number) {
-        if (!this.state) return;
+        if (!this.state || !this.started) return;
         const s = this.state;
         dt = Math.min(0.1, dt);
         if (this.started && !this.paused && s.status === 'playing') {

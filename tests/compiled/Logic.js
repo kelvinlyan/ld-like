@@ -121,6 +121,7 @@ function createGame(opts) {
         projectiles: [],
         floats: [],
         effects: [],
+        heroEffects: [],
         events: [],
         nextUid: 1,
         wave: 0,
@@ -200,7 +201,11 @@ function canSummon(s) {
 }
 function rollQuality(s) {
     const r = rnd(s);
-    const rates = CONFIG.economy.summonRates;
+    let rates = CONFIG.economy.summonRates;
+    for (const stage of CONFIG.economy.summonRateStages) {
+        if (s.wave >= stage.fromWave)
+            rates = stage.rates;
+    }
     let acc = 0;
     for (const q of CONFIG.qualities) {
         acc += rates[q];
@@ -311,7 +316,7 @@ function recipeStatus(s, heroId) {
 }
 function craftHero(s, heroId) {
     const h = HERO[heroId];
-    if (!h)
+    if (!h || s.status !== 'playing')
         return { ok: false };
     const st = recipeStatus(s, heroId);
     if (!st.ok) {
@@ -368,7 +373,7 @@ function craftHero(s, heroId) {
         pushEvent(s, 'toast', { text: '没有空格放置英雄' });
         return { ok: false, reason: '没有空格放置英雄' };
     }
-    cells[target] = { kind: 'hero', heroId, uid: uid(s), cd: 0, silence: 0, attacks: 0, equips: [] };
+    cells[target] = { kind: 'hero', heroId, uid: uid(s), cd: 0, silence: 0, attacks: 0, equips: [], ultReadyAt: s.time + h.ultimate.cd };
     s.cells = cells;
     s.stats.heroes++;
     s.selected = null;
@@ -512,6 +517,8 @@ function spawnMonster(s, o) {
         hp: o.hp,
         maxHp: o.hp,
         speedMul: o.speedMul || 1,
+        physicalDefense: o.physicalDefense || 0,
+        magicDefense: o.magicDefense || 0,
         dist: 0,
         alive: true,
         slow: 0,
@@ -559,7 +566,7 @@ function startWave(s, w) {
         if (w >= W.fast.fromWave)
             for (let k = 0; k < W.fast.perWave && idx >= 0; k++)
                 types[idx--] = 'fast';
-        const gap = n > 1 ? W.spawnWindow / n : 0;
+        const gap = n > 1 ? W.spawnWindow / (n - 1) : 0;
         types.forEach((t, i) => s.waveQueue.push({ t: i * gap, type: t, wave: w }));
     }
 }
@@ -651,12 +658,21 @@ function unitStats(s, entry) {
                 affixes.push(AFFIX[it.affix]);
         }
     }
-    return { atk: (d.atk + atkFlat) * atkMul, interval: d.interval / aspd, range, boss, effect, bounty, affixes };
+    let aura = 0;
+    for (let i = 0; i < s.cells.length; i++) {
+        const cell = s.cells[i];
+        if ((cell === null || cell === void 0 ? void 0 : cell.kind) === 'hero' && adjacentCells(entry.cell, i))
+            aura = Math.max(aura, HERO[cell.heroId].aura || 0);
+    }
+    return { atk: (d.atk + atkFlat) * (atkMul + aura), interval: d.interval / aspd, range, boss, effect, bounty, affixes };
 }
-function dealDamage(s, m, dmg, entry, st) {
+function dealDamage(s, m, dmg, entry, st, type) {
+    var _a;
+    if (type === void 0) { type = (_a = entry === null || entry === void 0 ? void 0 : entry.def) === null || _a === void 0 ? void 0 : _a.damageType; }
     if (!m.alive)
         return;
-    let d = dmg;
+    const defense = type === 'physical' ? m.physicalDefense : type === 'magic' ? m.magicDefense : 0;
+    let d = dmg * 100 / (100 + Math.max(0, defense || 0));
     if (m.type === 'boss' || m.type === 'elite')
         d *= 1 + st.boss;
     if (m.type === 'boss')
@@ -818,9 +834,25 @@ function applySlow(m, slow, effectMul) {
         m.slow = pct;
     m.slowT = Math.max(m.slowT, slow.duration);
 }
+function adjacentCells(a, b) {
+    const cols = CONFIG.rules.cols;
+    return Math.abs(a % cols - b % cols) + Math.abs(Math.floor(a / cols) - Math.floor(b / cols)) === 1;
+}
+function nearbyEnemies(s, center, radius, count, excluded = null) {
+    return s.monsters.filter(m => m.alive && m !== excluded && Math.hypot(m.x - center.x, m.y - center.y) <= radius * LAYOUT.cell)
+        .sort((a, b) => Math.hypot(a.x - center.x, a.y - center.y) - Math.hypot(b.x - center.x, b.y - center.y) || a.uid - b.uid)
+        .slice(0, count);
+}
+function forwardOnPath(from, to) {
+    return ((to - from) % PATH.total + PATH.total) % PATH.total;
+}
+function inFrostLine(field, distance) {
+    return Math.min(forwardOnPath(field.dist, distance), forwardOnPath(distance, field.dist)) <= field.radius * LAYOUT.cell;
+}
 function attack(s, entry, st, target) {
     var _a;
     const d = entry.def;
+    const u = entry.unit;
     const from = unitPos(entry);
     if (!entry.hero) {
         const facing = Math.sign(target.x - from.x) || ((_a = entry.unit.attackPose) === null || _a === void 0 ? void 0 : _a.facing) || -1;
@@ -831,12 +863,18 @@ function attack(s, entry, st, target) {
         color: projectileColor(d), x0: from.x, y0: from.y - 10, kind: entry.hero ? null : d.kind,
     });
     const eff = st.effect;
-    const hitOne = (m, mul) => {
-        dealDamage(s, m, st.atk * mul, entry, st);
-        if (m.alive || true)
-            applySlowToMaybe(m, d.slow, eff, s);
-    };
-    dealDamage(s, target, st.atk, entry, st);
+    let multiplier = 1;
+    if (d.focus) {
+        u.focusCount = u.focusUid === target.uid ? Math.min(d.focus.cap, (u.focusCount || 0) + 1) : 0;
+        u.focusUid = target.uid;
+        multiplier += d.focus.pct * u.focusCount;
+    }
+    dealDamage(s, target, st.atk * multiplier, entry, st);
+    const borrowed = u.borrowedFire;
+    if (borrowed && borrowed.expiresAt > s.time && borrowed.charges > 0) {
+        borrowed.charges--;
+        dealDamage(s, target, borrowed.damage, borrowed.source, borrowed.stats, 'magic');
+    }
     if (d.slow) {
         if (d.slow.radius) {
             for (const m of s.monsters)
@@ -847,14 +885,39 @@ function attack(s, entry, st, target) {
             applySlow(target, d.slow, eff);
     }
     if (d.splash) {
-        for (const m of s.monsters) {
-            if (m.alive && m !== target && Math.hypot(m.x - target.x, m.y - target.y) <= d.splash.radius * LAYOUT.cell) {
-                dealDamage(s, m, st.atk * d.splash.pct * (1 + eff), entry, st);
-            }
+        const splashTargets = d.splash.count === undefined
+            ? s.monsters.filter(m => m.alive && m !== target && Math.hypot(m.x - target.x, m.y - target.y) <= d.splash.radius * LAYOUT.cell)
+            : nearbyEnemies(s, target, d.splash.radius, d.splash.count, target);
+        for (const m of splashTargets) {
+            dealDamage(s, m, st.atk * d.splash.pct * (1 + eff), entry, st);
         }
     }
     let chain = d.chain;
-    entry.unit.attacks = (entry.unit.attacks || 0) + 1;
+    u.attacks = (u.attacks || 0) + 1;
+    if (d.burn && target.alive && u.attacks % d.burn.every === 0) {
+        const prior = s.heroEffects.find(e => e.kind === 'burn' && e.entry.unit === u && e.target === target);
+        if (prior) {
+            prior.ticks = d.burn.ticks;
+            prior.stats = st;
+        }
+        else {
+            s.heroEffects.push({ kind: 'burn', entry, stats: st, target, ticks: d.burn.ticks, nextAt: s.time + 1, pct: d.burn.pct });
+        }
+    }
+    if (d.trail) {
+        let trailing = null, nearest = d.trail.radius * LAYOUT.cell;
+        for (const m of s.monsters) {
+            if (!m.alive || m === target)
+                continue;
+            const gap = forwardOnPath(m.dist, target.dist);
+            if (gap <= nearest && (gap < nearest || !trailing || m.uid < trailing.uid)) {
+                trailing = m;
+                nearest = gap;
+            }
+        }
+        if (trailing)
+            dealDamage(s, trailing, st.atk * d.trail.pct, entry, st);
+    }
     if (d.everyNth && entry.unit.attacks % d.everyNth.n === 0)
         chain = d.everyNth.chain;
     if (chain) {
@@ -879,6 +942,135 @@ function attack(s, entry, st, target) {
     }
 }
 function applySlowToMaybe() { }
+function tryHeroUltimate(s, entry, st, units) {
+    var _a;
+    const hero = entry.unit, def = entry.def, skill = def.ultimate;
+    (_a = hero.ultReadyAt) !== null && _a !== void 0 ? _a : (hero.ultReadyAt = s.time + skill.cd);
+    if (hero.ultReadyAt > s.time + 1e-9)
+        return;
+    const from = unitPos(entry);
+    if (def.kind === 'storm') {
+        const allies = units.filter(ally => adjacentCells(entry.cell, ally.cell));
+        if (!allies.some(ally => ally.unit.silence <= 0 && nearestTarget(s, unitPos(ally), unitStats(s, ally).range)))
+            return;
+        for (const ally of allies) {
+            const damage = st.atk * skill.pct;
+            const buff = ally.unit.borrowedFire;
+            if (!buff || buff.expiresAt <= s.time || buff.charges <= 0 || buff.damage <= damage) {
+                ally.unit.borrowedFire = { source: entry, stats: st, damage, charges: skill.charges, expiresAt: s.time + skill.duration };
+            }
+            const to = unitPos(ally);
+            s.effects.push({ kind: 'heroLink', x: from.x, y: from.y, x2: to.x, y2: to.y, t: 0.5 });
+        }
+    }
+    else {
+        const target = def.kind === 'ranger'
+            ? nearbyEnemies(s, from, st.range, Infinity).sort((a, b) => Number(b.type === 'boss' || b.type === 'elite') - Number(a.type === 'boss' || a.type === 'elite') || b.hp - a.hp || a.uid - b.uid)[0]
+            : nearestTarget(s, from, st.range);
+        if (!target)
+            return;
+        if (def.kind === 'ranger') {
+            s.effects.push({ kind: 'heroArrow', x: from.x, y: from.y - 10, x2: target.x, y2: target.y, t: 0.38 });
+            dealDamage(s, target, st.atk * skill.pct, entry, st);
+        }
+        else if (def.kind === 'forge') {
+            const victims = [target, ...nearbyEnemies(s, target, skill.radius, skill.count - 1, target)];
+            for (const m of victims) {
+                dealDamage(s, m, st.atk * skill.pct, entry, st);
+                if (m.alive && m.type !== 'boss' && m.type !== 'elite')
+                    m.stunUntil = Math.max(m.stunUntil || 0, s.time + skill.stun);
+            }
+            s.effects.push({ kind: 'heroImpact', x: target.x, y: target.y, radius: skill.radius * LAYOUT.cell, t: 0.55 });
+        }
+        else if (def.kind === 'frost') {
+            const field = { kind: 'frost', entry, stats: st, dist: target.dist, radius: skill.radius,
+                expiresAt: s.time + skill.duration, pct: skill.pct, slow: skill.slow, bossSlow: skill.bossSlow, hit: new Set() };
+            s.heroEffects.push(field);
+            tickHeroEffect(s, field);
+        }
+        else if (def.kind === 'flame') {
+            const field = { kind: 'fire', entry, stats: st, x: target.x, y: target.y, radius: skill.radius,
+                count: skill.count, ticks: skill.ticks, nextAt: s.time, pct: skill.pct, expiresAt: s.time + skill.ticks };
+            s.heroEffects.push(field);
+            tickHeroEffect(s, field);
+        }
+        else if (def.kind === 'tempest') {
+            const ride = { kind: 'ride', entry, stats: st, start: target.dist, dist: target.dist, startedAt: s.time,
+                duration: skill.duration, distance: skill.distance * LAYOUT.cell, count: skill.count, pct: skill.pct, hit: new Set() };
+            s.heroEffects.push(ride);
+            tickHeroEffect(s, ride);
+        }
+    }
+    hero.ultReadyAt = s.time + skill.cd;
+    s.floats.push({ x: from.x, y: from.y - 30, text: skill.name, t: 0.85, color: '#ffc06e' });
+}
+// 返回 false 表示效果结束。伤害快照取自施放者，持续伤害不会触发普攻技能。
+function tickHeroEffect(s, field) {
+    var _a;
+    const { entry, stats, pct } = field;
+    if (field.kind === 'frost') {
+        if (field.expiresAt <= s.time + 1e-9)
+            return false;
+        for (const m of s.monsters) {
+            if (!m.alive || field.hit.has(m.uid) || !inFrostLine(field, m.dist))
+                continue;
+            field.hit.add(m.uid);
+            dealDamage(s, m, stats.atk * pct, entry, stats);
+        }
+    }
+    else if (field.kind === 'ride') {
+        const elapsed = Math.min(field.duration, s.time - field.startedAt);
+        const nextDist = field.start + field.distance * elapsed / field.duration;
+        const advance = nextDist - field.dist;
+        const candidates = [];
+        for (const m of s.monsters) {
+            if (!m.alive || field.hit.has(m.uid))
+                continue;
+            const travel = advance > 0 ? m.dist - ((_a = m.prevDist) !== null && _a !== void 0 ? _a : m.dist) : 0;
+            const gap = forwardOnPath(field.dist, m.dist - travel);
+            const relative = gap > PATH.total / 2 ? gap - PATH.total : gap;
+            const closing = advance - travel;
+            if (Math.abs(relative) < 1e-9)
+                candidates.push({ m, at: 0 });
+            else if (closing !== 0) {
+                const at = relative / closing;
+                if (at >= 0 && at <= 1 + 1e-9)
+                    candidates.push({ m, at });
+            }
+        }
+        candidates.sort((a, b) => a.at - b.at || a.m.uid - b.m.uid);
+        for (const { m } of candidates.slice(0, field.count - field.hit.size)) {
+            field.hit.add(m.uid);
+            dealDamage(s, m, stats.atk * pct, entry, stats);
+        }
+        field.dist = nextDist;
+        if (elapsed >= field.duration - 1e-9)
+            return false;
+    }
+    else if (field.kind === 'fire') {
+        if (field.ticks > 0 && s.time + 1e-9 >= field.nextAt) {
+            for (const m of nearbyEnemies(s, field, field.radius, field.count))
+                dealDamage(s, m, stats.atk * pct, entry, stats);
+            field.ticks--;
+            field.nextAt += 1;
+            s.effects.push({ kind: 'heroEmber', x: field.x, y: field.y, radius: field.radius * LAYOUT.cell, t: 0.35 });
+        }
+        if (field.expiresAt <= s.time + 1e-9)
+            return false;
+    }
+    else {
+        if (!field.target.alive)
+            return false;
+        if (s.time + 1e-9 >= field.nextAt) {
+            dealDamage(s, field.target, stats.atk * pct, entry, stats);
+            field.ticks--;
+            field.nextAt += 1;
+        }
+        if (field.ticks <= 0 || !field.target.alive)
+            return false;
+    }
+    return true;
+}
 function projectileColor(d) {
     const q = d.quality;
     if (q === 'white')
@@ -931,6 +1123,7 @@ function silenceRandom(s, count, duration) {
 }
 // ---------- main update ----------
 function update(s, dt) {
+    var _a;
     if (s.status !== 'playing')
         return;
     dt = Math.min(dt, 0.1);
@@ -939,7 +1132,7 @@ function update(s, dt) {
     if (s.waveQueue.length) {
         const pending = [];
         for (const q of s.waveQueue) {
-            if (q.t <= s.waveTimer + 1e-9)
+            if (q.t <= s.waveTimer + dt + 1e-9)
                 spawnFromQueue(s, q);
             else
                 pending.push(q);
@@ -949,22 +1142,30 @@ function update(s, dt) {
     }
     // 怪物移动与技能
     const baseSpeed = PATH.total / CONFIG.waves.lapSeconds;
+    const frostLines = s.heroEffects.filter(e => e.kind === 'frost' && e.expiresAt > s.time - dt + 1e-9);
     for (const m of s.monsters) {
         if (!m.alive)
             continue;
+        m.prevDist = m.dist;
         if (m.slowT > 0) {
             m.slowT -= dt;
             if (m.slowT <= 0)
                 m.slow = 0;
         }
-        m.dist += baseSpeed * m.speedMul * (1 - (m.slowT > 0 ? m.slow : 0)) * dt;
+        const activeDt = Math.min(dt, Math.max(0, s.time - ((_a = m.stunUntil) !== null && _a !== void 0 ? _a : -Infinity)));
+        let slow = m.slowT > 0 ? m.slow : 0;
+        for (const field of frostLines) {
+            if (inFrostLine(field, m.dist))
+                slow = Math.max(slow, m.type === 'boss' || m.type === 'elite' ? field.bossSlow : field.slow);
+        }
+        m.dist += baseSpeed * m.speedMul * (1 - slow) * activeDt;
         const p = pathPos(m.dist);
         m.x = p.x;
         m.y = p.y;
         if (m.hit > 0)
             m.hit -= dt;
-        if (m.silenceEvery) {
-            m.skillT -= dt;
+        if (m.silenceEvery && activeDt > 0) {
+            m.skillT -= activeDt;
             if (m.skillT <= 0) {
                 m.skillT += m.silenceEvery;
                 silenceRandom(s, m.silenceCount, m.silenceDuration);
@@ -972,6 +1173,7 @@ function update(s, dt) {
             }
         }
     }
+    s.heroEffects = s.heroEffects.filter(field => tickHeroEffect(s, field));
     // 单位攻击
     for (const c of s.cells) {
         if (!c)
@@ -981,13 +1183,20 @@ function update(s, dt) {
             if (u.silence > 0)
                 u.silence -= dt;
     }
-    for (const e of allUnits(s)) {
+    const units = allUnits(s);
+    for (const e of units) {
+        if (s.status !== 'playing')
+            break;
         const u = e.unit;
         const st = unitStats(s, e);
         if (u.cd > 0)
             u.cd -= dt;
         if (u.silence > 0)
             continue;
+        if (e.hero)
+            tryHeroUltimate(s, e, st, units);
+        if (s.status !== 'playing')
+            break;
         if (u.cd <= 0) {
             const t = nearestTarget(s, unitPos(e), st.range);
             if (t) {
@@ -1024,13 +1233,13 @@ function update(s, dt) {
     // 波次进度
     if (!s.barPaused) {
         s.waveTimer += dt;
-        if (s.waveTimer >= CONFIG.waves.interval) {
+        if (s.waveTimer + 1e-9 >= CONFIG.waves.interval) {
             if (s.boss) {
                 s.waveTimer = CONFIG.waves.interval;
                 s.barPaused = true; // 进度条走满且 Boss 未死：暂停，不进入下一波
             }
             else if (s.wave < CONFIG.rules.totalWaves) {
-                const over = s.waveTimer - CONFIG.waves.interval;
+                const over = Math.max(0, s.waveTimer - CONFIG.waves.interval);
                 startWave(s, s.wave + 1);
                 s.waveTimer = over;
             }

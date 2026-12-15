@@ -82,15 +82,134 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
 // 英雄合成
 {
   const s = fresh(); s.cells.fill(null);
-  put(s, 3, 'w_bow', 2); put(s, 4, 'b_ice', 1);
+  put(s, 3, 'o_wind', 2); put(s, 4, 'b_ice', 1); put(s, 5, 'p_cross', 1);
   ok(R.recipeStatus(s, 'h_ranger').ok, 'recipe ok');
   ok(!R.recipeStatus(s, 'h_forge').ok, 'recipe missing');
   const r = R.craftHero(s, 'h_ranger');
   ok(r.ok && r.cell === 3 && s.cells[3].kind === 'hero' && !s.cells[4], 'hero placed in first material cell');
   ok(R.population(s) === 2, 'leftover minion + hero population');
-  ok(s.cells.some((c) => c && c.kind === 'minion' && c.id === 'w_bow'), 'leftover remains');
+  ok(s.cells.some((c) => c && c.kind === 'minion' && c.id === 'o_wind'), 'leftover remains');
+  ok(s.cells[3].ultReadyAt === s.time + 16, 'ultimate starts charging after fusion');
+}
+// 品质随波次提升，传奇英雄从配方获得。
+{
+  const s = fresh();
+  const expected = [
+    [1, [0, 0.7001, 0.9201, 0.9901]],
+    [10, [0, 0.7001, 0.9201, 0.9901]],
+    [11, [0, 0.5601, 0.8401, 0.9701]],
+    [20, [0, 0.5601, 0.8401, 0.9701]],
+    [21, [0, 0.4201, 0.7301, 0.9301]],
+    [30, [0, 0.4201, 0.7301, 0.9301]],
+  ];
+  for (const [wave, samples] of expected) {
+    s.wave = wave;
+    samples.forEach((r, i) => {
+      s.rng = () => r;
+      ok(R.rollQuality(s) === C.qualities[i], 'summon quality tier: wave ' + wave + ', index ' + i);
+    });
+  }
+  for (const def of C.heroes) {
+    const ingredients = Object.keys(def.recipe);
+    const qualities = ingredients.map(id => R.MINION[id].quality);
+    ok(ingredients.length === 3 && Object.values(def.recipe).every(n => n === 1)
+      && def.quality === 'orange'
+      && (def.id === 'h_forge' ? qualities.every(q => q === 'blue') : qualities.includes('purple')),
+    'legendary rarity and recipe: ' + def.name);
+  }
+}
+// 大招从实际战斗更新触发，并按效果独立结算。
+{
+  function fixture(heroId) {
+    const s = fresh();
+    s.cells.fill(null);
+    s.waveQueue = [];
+    const unit = { kind: 'hero', heroId, uid: R.uid(s), cd: 999, silence: 0, attacks: 0, equips: [], ultReadyAt: 0 };
+    s.cells[0] = unit;
+    return { s, unit };
+  }
+  function enemy(s, distance, type = 'normal') {
+    const m = R.spawnMonster(s, { type, hp: 100000, wave: 1 });
+    Object.assign(m, R.pathPos(distance), { dist: distance, speedMul: 0 });
+    return m;
+  }
+  const ranger = fixture('h_ranger');
+  const closer = enemy(ranger.s, 350);
+  const boss = enemy(ranger.s, 300, 'boss');
+  R.update(ranger.s, 0.05);
+  ok(boss.hp === 100000 - 80 * 6.5 && closer.hp === 100000, 'moon arrow prioritizes boss');
+  ok(ranger.unit.ultReadyAt === ranger.s.time + 16, 'ranger cooldown begins again only on cast');
+  const shot = R.allUnits(ranger.s)[0], stats = R.unitStats(ranger.s, shot);
+  R.attack(ranger.s, shot, stats, closer);
+  R.attack(ranger.s, shot, stats, closer);
+  ok(closer.hp === 100000 - 80 - 84, 'hunt stacks on consecutive hits');
+
+  const forge = fixture('h_forge');
+  const crowd = Array.from({ length: 6 }, (_, i) => enemy(forge.s, 321 + i * 4, i === 0 ? 'elite' : 'normal'));
+  R.update(forge.s, 0.05);
+  ok(crowd.filter(m => m.hp < 100000).length === 5, 'anvil hits at most five targets');
+  ok(!crowd[0].stunUntil && crowd.some(m => m.stunUntil > forge.s.time), 'ordinary target stunned, elite immune');
+
+  const lamp = fixture('h_storm');
+  put(lamp.s, 2, 'w_bow', 1);
+  const lampTarget = enemy(lamp.s, 365);
+  R.update(lamp.s, 0.05);
+  ok(lamp.unit.ultReadyAt === 0, 'lamp holds ultimate without adjacent allies');
+  put(lamp.s, 1, 'w_bow', 1);
+  R.update(lamp.s, 0.05);
+  const ally = R.allUnits(lamp.s).find(entry => entry.cell === 1);
+  const allyStats = R.unitStats(lamp.s, ally);
+  ok(Math.abs(allyStats.atk - 10.6) < 1e-6 && ally.unit.borrowedFire.charges === 1 && !lamp.s.cells[2].units[0].borrowedFire, 'lamp buffs only orthogonal neighbor and consumes a charge');
+  const after = lampTarget.hp;
+  R.attack(lamp.s, ally, allyStats, lampTarget);
+  R.attack(lamp.s, ally, allyStats, lampTarget);
+  ok(Math.abs(lampTarget.hp - (after - 21.2 - 54)) < 1e-6, 'borrowed fire contributes only two magical attack charges');
+
+  const frost = fixture('h_frost');
+  const chilled = enemy(frost.s, 335);
+  R.update(frost.s, 0.05);
+  const beforeFrost = chilled.hp;
+  chilled.speedMul = 1;
+  R.update(frost.s, 0.1);
+  ok(beforeFrost === 100000 - 140 * 1.2 && chilled.hp === beforeFrost
+    && Math.abs(chilled.dist - 335 - R.PATH.total / C.waves.lapSeconds * 0.06) < 1e-6, 'frost line damages on entry once and slows while inside');
+
+  const flame = fixture('h_flame');
+  const burning = enemy(flame.s, 335);
+  R.update(flame.s, 0.05);
+  run(flame.s, 2.15);
+  ok(burning.hp === 100000 - 3 * 160 * 1.8, 'fire field hits three times');
+  const burnEntry = R.allUnits(flame.s)[0];
+  const burnStats = R.unitStats(flame.s, burnEntry);
+  flame.unit.attacks = 2;
+  const beforeBurn = burning.hp;
+  R.attack(flame.s, burnEntry, burnStats, burning);
+  run(flame.s, 2.15);
+  ok(burning.hp === beforeBurn - 160 - 2 * 160 * 0.45, 'burn ticks twice after the third attack');
+
+  const ride = fixture('h_tempest');
+  const corner = R.PATH.segs[0].len;
+  const first = enemy(ride.s, corner - 5);
+  const next = enemy(ride.s, corner + 164);
+  R.update(ride.s, 0.05);
+  run(ride.s, 1.3);
+  ok(first.hp === 100000 - 190 * 3.3 && next.hp === first.hp && ride.s.heroEffects.length === 0, 'thunder carriage turns the corner and hits each enemy once');
 }
 // 波次与 Boss
+{
+  const s = fresh();
+  const n = R.waveCount(1);
+  ok(C.waves.interval === 20 && C.waves.spawnWindow === 15, 'wave duration and spawn window');
+  ok(s.waveQueue.length === n && s.waveQueue[0].t === 0 && s.waveQueue[n - 1].t === 15, 'spawns span the entire first 15 seconds');
+  for (let i = 0; i < 149; i++) R.update(s, 0.1);
+  ok(s.monsters.length === n - 1, 'last monster waits for the end of the spawn window');
+  R.update(s, 0.1);
+  ok(s.waveQueue.length === 0 && s.monsters.length === n, 'all monsters have spawned at 15 seconds');
+  for (let i = 0; i < 49; i++) R.update(s, 0.1);
+  ok(s.wave === 1 && s.monsters.length === n, 'no new spawns during the cleanup window');
+  R.update(s, 0.1);
+  ok(s.wave === 2, 'next wave starts after 20 seconds');
+}
 {
   const s = R.createGame({ seed: 3 }); s.cells.fill(null);
   ok(s.wave === 1 && s.gold === 150 + 22, 'wave 1 gold +22');
@@ -100,7 +219,7 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   ok(bosses.length === 1 && s.waveQueue.length === 0 && s.monsters.length === 1, 'boss wave: one boss only');
   ok(s.boss && s.boss.countdown === 60, 'boss countdown starts');
   run(s, 10); ok(s.boss.countdown < 51 && s.boss.countdown > 49, 'countdown ticks ' + s.boss.countdown);
-  run(s, 10); ok(s.wave === 10 && s.barPaused && Math.abs(s.waveTimer - 18) < 1e-6, 'bar pauses when full & boss alive');
+  run(s, 10); ok(s.wave === 10 && s.barPaused && Math.abs(s.waveTimer - 20) < 1e-6, 'bar pauses when full & boss alive');
   run(s, 5); ok(s.wave === 10, 'no next wave while boss alive');
   // 击杀 boss
   const b = s.monsters.find((m) => m.type === 'boss'); b.hp = 0; b.alive = false;
