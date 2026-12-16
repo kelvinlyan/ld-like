@@ -89,7 +89,7 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   ok(r.ok && r.cell === 3 && s.cells[3].kind === 'hero' && !s.cells[4], 'hero placed in first material cell');
   ok(R.population(s) === 2, 'leftover minion + hero population');
   ok(s.cells.some((c) => c && c.kind === 'minion' && c.id === 'o_wind'), 'leftover remains');
-  ok(s.cells[3].ultReadyAt === s.time + 16, 'ultimate starts charging after fusion');
+  ok(s.cells[3].mana === 0, 'fused hero starts without mana');
 }
 // 品质随波次提升，传奇英雄从配方获得。
 {
@@ -120,11 +120,14 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
 }
 // 大招从实际战斗更新触发，并按效果独立结算。
 {
+  function heroUnit(s, heroId, mana = R.HERO[heroId].ultimate.manaCost) {
+    return { kind: 'hero', heroId, uid: R.uid(s), cd: 999, silence: 0, attacks: 0, equips: [], mana };
+  }
   function fixture(heroId) {
     const s = fresh();
     s.cells.fill(null);
     s.waveQueue = [];
-    const unit = { kind: 'hero', heroId, uid: R.uid(s), cd: 999, silence: 0, attacks: 0, equips: [], ultReadyAt: 0 };
+    const unit = heroUnit(s, heroId);
     s.cells[0] = unit;
     return { s, unit };
   }
@@ -133,16 +136,36 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
     Object.assign(m, R.pathPos(distance), { dist: distance, speedMul: 0 });
     return m;
   }
+  const charging = fixture('h_ranger');
+  charging.unit.mana = 0;
+  charging.unit.cd = 0;
+  run(charging.s, 1);
+  ok(charging.unit.mana === 0, 'waiting without a target does not generate mana');
+  const dummy = enemy(charging.s, 350);
+  charging.unit.silence = 1;
+  R.update(charging.s, 0.05);
+  ok(charging.unit.mana === 0 && dummy.hp === 100000, 'silence blocks attacks and attack mana');
+  charging.unit.silence = 0;
+  R.update(charging.s, 0.05);
+  ok(charging.unit.mana === C.heroMana.onAttack && dummy.hp === 100000 - 80, 'one basic attack restores mana');
+  charging.unit.mana = R.HERO.h_ranger.ultimate.manaCost - C.heroMana.onAttack;
+  charging.unit.cd = 0;
+  R.update(charging.s, 0.05);
+  ok(charging.unit.mana === 0 && dummy.hp === 100000 - 80 - 84 - 520, 'attack that reaches full mana immediately casts the ultimate');
+
   const ranger = fixture('h_ranger');
+  R.update(ranger.s, 0.05);
+  ok(ranger.unit.mana === R.HERO.h_ranger.ultimate.manaCost, 'a full hero retains mana without a target');
   const closer = enemy(ranger.s, 350);
   const boss = enemy(ranger.s, 300, 'boss');
   R.update(ranger.s, 0.05);
   ok(boss.hp === 100000 - 80 * 6.5 && closer.hp === 100000, 'moon arrow prioritizes boss');
-  ok(ranger.unit.ultReadyAt === ranger.s.time + 16, 'ranger cooldown begins again only on cast');
+  ok(ranger.unit.mana === 0, 'casting spends the ultimate cost');
   const shot = R.allUnits(ranger.s)[0], stats = R.unitStats(ranger.s, shot);
   R.attack(ranger.s, shot, stats, closer);
   R.attack(ranger.s, shot, stats, closer);
   ok(closer.hp === 100000 - 80 - 84, 'hunt stacks on consecutive hits');
+  ok(ranger.unit.mana === 2 * C.heroMana.onAttack, 'bonus attack damage does not generate extra mana');
 
   const forge = fixture('h_forge');
   const crowd = Array.from({ length: 6 }, (_, i) => enemy(forge.s, 321 + i * 4, i === 0 ? 'elite' : 'normal'));
@@ -154,16 +177,24 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   put(lamp.s, 2, 'w_bow', 1);
   const lampTarget = enemy(lamp.s, 365);
   R.update(lamp.s, 0.05);
-  ok(lamp.unit.ultReadyAt === 0, 'lamp holds ultimate without adjacent allies');
+  ok(lamp.unit.mana === R.HERO.h_storm.ultimate.manaCost, 'lamp holds mana without adjacent allies');
   put(lamp.s, 1, 'w_bow', 1);
+  lamp.s.cells[6] = { ...heroUnit(lamp.s, 'h_ranger', 96), silence: 1 };
+  lamp.s.cells[7] = heroUnit(lamp.s, 'h_frost', 0);
   R.update(lamp.s, 0.05);
   const ally = R.allUnits(lamp.s).find(entry => entry.cell === 1);
   const allyStats = R.unitStats(lamp.s, ally);
   ok(Math.abs(allyStats.atk - 10.6) < 1e-6 && ally.unit.borrowedFire.charges === 1 && !lamp.s.cells[2].units[0].borrowedFire, 'lamp buffs only orthogonal neighbor and consumes a charge');
+  ok(lamp.unit.mana === 0 && lamp.s.cells[6].mana === 100 && lamp.s.cells[7].mana === 0 && ally.unit.mana === undefined,
+    'borrowed fire restores mana only to adjacent heroes, capped at their ultimate cost');
   const after = lampTarget.hp;
   R.attack(lamp.s, ally, allyStats, lampTarget);
   R.attack(lamp.s, ally, allyStats, lampTarget);
   ok(Math.abs(lampTarget.hp - (after - 21.2 - 54)) < 1e-6, 'borrowed fire contributes only two magical attack charges');
+  lamp.unit.mana = R.HERO.h_storm.ultimate.manaCost;
+  lamp.s.cells[6].mana = 70;
+  R.update(lamp.s, 0.05);
+  ok(lamp.s.cells[6].mana === 80, 'borrowed fire gives the full ten mana below the cap');
 
   const frost = fixture('h_frost');
   const chilled = enemy(frost.s, 335);
@@ -293,6 +324,30 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   ok(!R.equipFromBag(s, 3, 0).ok && s.cells[0].equips.length === 2, 'max 2');
   const st = R.unitStats(s, { cell: 0, unit: s.cells[0], def: R.HERO.h_ranger, hero: true });
   ok(st.atk > 80, 'equipment raises attack ' + st.atk);
+}
+// 基础倍率只放大初始属性，整体倍率在固定加成之后结算。
+{
+  const s = fresh();
+  s.cells.fill(null);
+  s.cells[0] = { kind: 'hero', heroId: 'h_ranger', equips: [R.makeLowEquip(s, 'e_bow')] };
+  s.buffs.atk = 1;
+  s.buffs.aspd = 1;
+  const entry = R.allUnits(s)[0];
+  const equipment = R.EQUIP.e_bow;
+  const original = equipment.stat;
+  equipment.stat = { ...original, baseAtkBonus: 0.20, atkBonus: 0.10, baseAspdBonus: 0.20, aspdFlat: 0.25, aspd: 0.08 };
+  try {
+    const stats = R.unitStats(s, entry);
+    ok(stats.baseAtk === 80 && stats.baseAspd === 1.25, 'base stats only use the hero initial stats');
+    ok(Math.abs(stats.atk - 130) < 1e-9, 'attack applies base bonus, then flat bonus, then overall multiplier');
+    ok(Math.abs(stats.aspd - 2.10) < 1e-9 && Math.abs(stats.interval - 1 / 2.10) < 1e-9,
+      'attack speed uses the same ordering and determines the attack interval');
+  } finally {
+    equipment.stat = original;
+  }
+  entry.unit.equips = [R.makeLowEquip(s, 'e_feather')];
+  const featherStats = R.unitStats(s, entry);
+  ok(Math.abs(featherStats.aspd - 1.25 * 1.08 * 1.12) < 1e-9, 'feather boosts base speed before the global speed buff');
 }
 // 第 30 波胜利
 {

@@ -253,7 +253,7 @@ function craftHero(s, heroId) {
     for (let i = 0; i < CELLS; i++) if (!cells[i]) { target = i; break; }
   }
   if (target < 0) { pushEvent(s, 'toast', { text: '没有空格放置英雄' }); return { ok: false, reason: '没有空格放置英雄' }; }
-  cells[target] = { kind: 'hero', heroId, uid: uid(s), cd: 0, silence: 0, attacks: 0, equips: [], ultReadyAt: s.time + h.ultimate.cd };
+  cells[target] = { kind: 'hero', heroId, uid: uid(s), cd: 0, silence: 0, attacks: 0, equips: [], mana: 0 };
   s.cells = cells;
   s.stats.heroes++;
   s.selected = null;
@@ -277,10 +277,10 @@ function makeLowEquip(s, id) {
 function itemName(item) {
   if (!item) return '';
   if (item.tier === 'low') return EQUIP[item.base].name;
-  return '高阶·' + item.parts.map((p) => EQUIP[p].name).join('+');
+  return '成品·' + item.parts.map((p) => EQUIP[p].name).join('+');
 }
 function itemStats(item) {
-  const out = { atk: 0, aspd: 0, range: 0, boss: 0, effect: 0, bounty: 0 };
+  const out = { baseAtkBonus: 0, atk: 0, atkBonus: 0, baseAspdBonus: 0, aspdFlat: 0, aspd: 0, range: 0, boss: 0, effect: 0, bounty: 0 };
   if (!item) return out;
   if (item.tier === 'low') {
     Object.assign(out, addStats(out, EQUIP[item.base].stat, 1));
@@ -297,7 +297,7 @@ function mergeBag(s, a, b) {
   if (a === b) return { ok: false };
   const ia = s.bag[a], ib = s.bag[b];
   if (!ia || !ib) return { ok: false };
-  if (ia.tier !== 'low' || ib.tier !== 'low') { pushEvent(s, 'toast', { text: '高阶装备不能再合成' }); return { ok: false, reason: '高阶装备不能再合成' }; }
+  if (ia.tier !== 'low' || ib.tier !== 'low') { pushEvent(s, 'toast', { text: '成品装备不能再合成' }); return { ok: false, reason: '成品装备不能再合成' }; }
   const affix = pick(s, CONFIG.highTier.affixes).id;
   s.bag[a] = null;
   s.bag[b] = { uid: uid(s), tier: 'high', parts: [ia.base, ib.base], affix };
@@ -475,15 +475,17 @@ function allUnits(s) {
 
 function unitStats(s, entry) {
   const d = entry.def;
-  let atkMul = 1 + 0.15 * (s.buffs.atk || 0);
-  let aspd = 1 + 0.12 * (s.buffs.aspd || 0);
-  let range = d.range + 0.5 * (s.buffs.range || 0);
-  let atkFlat = 0, boss = d.bossBonus || 0, effect = 0, bounty = 0;
+  const baseAtk = d.atk;
+  const baseAspd = 1 / d.interval;
+  const modifiers = {
+    baseAtkBonus: 0, atk: 0, atkBonus: 0.15 * (s.buffs.atk || 0),
+    baseAspdBonus: 0, aspdFlat: 0, aspd: 0.12 * (s.buffs.aspd || 0),
+    range: 0.5 * (s.buffs.range || 0), boss: d.bossBonus || 0, effect: 0, bounty: 0,
+  };
   const affixes = [];
   if (entry.hero) {
     for (const it of entry.unit.equips) {
-      const st = itemStats(it);
-      atkFlat += st.atk; aspd += st.aspd; range += st.range; boss += st.boss; effect += st.effect; bounty += st.bounty;
+      addStats(modifiers, itemStats(it), 1);
       if (it.tier === 'high') affixes.push(AFFIX[it.affix]);
     }
   }
@@ -492,7 +494,10 @@ function unitStats(s, entry) {
     const cell = s.cells[i];
     if (cell?.kind === 'hero' && adjacentCells(entry.cell, i)) aura = Math.max(aura, HERO[cell.heroId].aura || 0);
   }
-  return { atk: (d.atk + atkFlat) * (atkMul + aura), interval: d.interval / aspd, range, boss, effect, bounty, affixes };
+  const atk = (baseAtk + baseAtk * modifiers.baseAtkBonus + modifiers.atk) * (1 + modifiers.atkBonus + aura);
+  const aspd = (baseAspd + baseAspd * modifiers.baseAspdBonus + modifiers.aspdFlat) * (1 + modifiers.aspd);
+  return { baseAtk, baseAspd, atk, aspd, interval: 1 / aspd, range: d.range + modifiers.range,
+    boss: modifiers.boss, effect: modifiers.effect, bounty: modifiers.bounty, affixes };
 }
 
 function dealDamage(s, m, dmg, entry, st, type = entry?.def?.damageType) {
@@ -560,7 +565,7 @@ function rollBuffChoices(s) {
 function applyBuff(s, buffId) {
   s.buffs[buffId] = (s.buffs[buffId] || 0) + 1;
   if (buffId === 'randequip') {
-    const item = makeLowEquip(s); // 从 6 件低阶装备中均匀随机
+    const item = makeLowEquip(s); // 从 6 件材料装备中均匀随机
     const got = addEquipment(s, item); // 背包满时按已确认规则丢弃并提示
     pushEvent(s, 'randequip', { name: itemName(item), got });
   }
@@ -705,6 +710,7 @@ function attack(s, entry, st, target) {
   }
   let chain = d.chain;
   u.attacks = (u.attacks || 0) + 1;
+  if (entry.hero) restoreHeroMana(entry, CONFIG.heroMana.onAttack);
   if (d.burn && target.alive && u.attacks % d.burn.every === 0) {
     const prior = s.heroEffects.find(e => e.kind === 'burn' && e.entry.unit === u && e.target === target);
     if (prior) {
@@ -747,10 +753,14 @@ function attack(s, entry, st, target) {
 }
 function applySlowToMaybe() {}
 
+function restoreHeroMana(entry, amount) {
+  const hero = entry.unit;
+  hero.mana = Math.min(entry.def.ultimate.manaCost, (hero.mana ?? 0) + amount);
+}
+
 function tryHeroUltimate(s, entry, st, units) {
   const hero = entry.unit, def = entry.def, skill = def.ultimate;
-  hero.ultReadyAt ??= s.time + skill.cd;
-  if (hero.ultReadyAt > s.time + 1e-9) return;
+  if ((hero.mana ?? 0) < skill.manaCost) return;
   const from = unitPos(entry);
   if (def.kind === 'storm') {
     const allies = units.filter(ally => adjacentCells(entry.cell, ally.cell));
@@ -761,6 +771,7 @@ function tryHeroUltimate(s, entry, st, units) {
       if (!buff || buff.expiresAt <= s.time || buff.charges <= 0 || buff.damage <= damage) {
         ally.unit.borrowedFire = { source: entry, stats: st, damage, charges: skill.charges, expiresAt: s.time + skill.duration };
       }
+      if (ally.hero) restoreHeroMana(ally, skill.restoreMana);
       const to = unitPos(ally);
       s.effects.push({ kind: 'heroLink', x: from.x, y: from.y, x2: to.x, y2: to.y, t: 0.5 });
     }
@@ -797,7 +808,7 @@ function tryHeroUltimate(s, entry, st, units) {
       tickHeroEffect(s, ride);
     }
   }
-  hero.ultReadyAt = s.time + skill.cd;
+  hero.mana -= skill.manaCost;
   s.floats.push({ x: from.x, y: from.y - 30, text: skill.name, t: 0.85, color: '#ffc06e' });
 }
 
@@ -958,8 +969,12 @@ function update(s, dt) {
     if (u.cd <= 0) {
       const t = nearestTarget(s, unitPos(e), st.range);
       if (t) {
+        const manaBefore = u.mana ?? 0;
         attack(s, e, st, t);
         u.cd = st.interval;
+        if (e.hero && s.status === 'playing' && manaBefore < e.def.ultimate.manaCost && u.mana >= e.def.ultimate.manaCost) {
+          tryHeroUltimate(s, e, st, units);
+        }
       }
     }
   }

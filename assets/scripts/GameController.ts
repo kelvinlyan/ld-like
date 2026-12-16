@@ -4,10 +4,11 @@
 // 规则全部由 ./game/Logic 提供，这里只负责显示和把操作转交给逻辑函数。
 import {
     _decorator, Component, Node, Sprite, Label, Graphics, UITransform, UIOpacity, Color, SpriteFrame,
-    resources, sys, Vec3, EventTouch, Layers, tween, view,
+    resources, sys, Vec3, EventTouch, Layers, tween, view, Texture2D, Rect as TextureRect, Size,
 } from 'cc';
 import R from './game/Logic';
 import { GUIDE_LEVELS, GuideEntry, MINION_GUIDE, guideStats } from './game/MinionGuide';
+import { EQUIPMENT_ATLAS, EQUIPMENT_MATERIALS, EQUIPMENT_RECIPES } from './game/EquipmentRecipes';
 
 const { ccclass } = _decorator;
 
@@ -68,6 +69,14 @@ interface MinionUnit {
 interface Rect { x: number; y: number; w: number; h: number; }
 interface MenuAction { id: string; rect: Rect; }
 interface GuidePortrait { sprite: Sprite; id: string; size: number; }
+interface EquipmentIcon {
+    background: Graphics;
+    parts: { sprite: Sprite; label: Label }[];
+    size: number;
+}
+type RecipeTab = 'heroes' | 'equipment';
+const RECIPE_PAGE_SIZE = 6;
+const RECIPE_RAIL: Rect = { x: 10, y: 778, w: 520, h: 96 };
 const GUIDE_DETAIL_RECT: Rect = { x: 45, y: 264, w: 128, h: 36 };
 function inRect(p: { x: number; y: number }, r: Rect, pad = 0): boolean {
     return p.x >= r.x - pad && p.x <= r.x + r.w + pad && p.y >= r.y - pad && p.y <= r.y + r.h + pad;
@@ -161,7 +170,7 @@ export class GameController extends Component {
     private view: any = { dragFrom: null, dragPos: null, dropTarget: null };
 
     private frames: { [id: string]: SpriteFrame } = {};
-    private artReady = false;
+    private equipmentFrames: SpriteFrame[] = [];
     private artFailed: string[] = [];
 
     // 节点
@@ -176,7 +185,6 @@ export class GameController extends Component {
     private hud: Node = null!;
 
     private unitPool: Pool<UnitSprite> = { items: [], used: 0 };
-    private iconPool: Pool<UnitSprite> = { items: [], used: 0 };
     private monsterLabels: Pool<Label> = { items: [], used: 0 };
     private floatLabels: Pool<Label> = { items: [], used: 0 };
     private badgeLabels: Pool<Label> = { items: [], used: 0 };
@@ -192,9 +200,14 @@ export class GameController extends Component {
     private ptr: any = null;
     private bdrag: any = null;
     private bagSel: number | null = null;
-    private mythSig = '';
+    private recipePanel!: Node;
+    private recipeContent!: Node;
+    private recipeActions: MenuAction[] = [];
+    private recipeTab: RecipeTab = 'heroes';
+    private recipeSelection: Record<RecipeTab, number> = { heroes: 0, equipment: 0 };
+    private recipeSig = '';
+    private recipeTouchX: number | null = null;
     private bagSig = '';
-    private mythOpen = false;
     private bagOpen = false;
 
     // 命中区域（浏览器坐标），每帧由布局函数写入
@@ -233,7 +246,7 @@ export class GameController extends Component {
     }
     private saveMeta(m: any) { try { sys.localStorage.setItem(C.meta.storageKey, JSON.stringify(m)); } catch (e) {} }
 
-    // ---------- 角色图片 ----------
+    // ---------- 角色与配方图片 ----------
     private loadArt() {
         let left = UNIT_IDS.length;
         UNIT_IDS.forEach((id) => {
@@ -245,10 +258,30 @@ export class GameController extends Component {
                 }
                 left--;
                 if (left === 0) {
-                    this.artReady = true;
                     if (this.artFailed.length) console.error('[肉鸽塔防] 以下角色图片未能加载：' + this.artFailed.join(', '));
+                    if (this.recipePanel.active) this.renderRecipes();
                 }
             });
+        });
+        resources.load('equipment-recipes/texture', Texture2D, (err, texture) => {
+            if (err || !texture) { console.error('[肉鸽塔防] 装备图标加载失败', err); return; }
+            const { columns, stride, inset, size } = EQUIPMENT_ATLAS;
+            const count = EQUIPMENT_MATERIALS.length + EQUIPMENT_RECIPES.length;
+            this.equipmentFrames = Array.from({ length: count }, (_, index) => {
+                const frame = new SpriteFrame();
+                const x = (index % columns) * stride + inset;
+                const y = Math.floor(index / columns) * stride + inset;
+                frame.texture = texture;
+                frame.rect = new TextureRect(x, y, size, size);
+                frame.originalSize = new Size(size, size);
+                frame.packable = false;
+                return frame;
+            });
+            const bagArtwork = EQUIPMENT_RECIPES.findIndex(recipe => recipe.name === '破晓剑盾');
+            this.hudRefs.bagIcon.spriteFrame = this.equipmentFrames[EQUIPMENT_MATERIALS.length + bagArtwork];
+            if (this.panels.bag.active) this.renderBag();
+            if (this.bdrag?.moved) this.drawGhost(this.state.bag[this.bdrag.slot]);
+            if (this.recipePanel.active && this.recipeTab === 'equipment') this.renderRecipes();
         });
         resources.load('bg/spriteFrame', SpriteFrame, (err, sf) => {
             if (!err && sf && this.hudRefs.bg) { this.hudRefs.bg.spriteFrame = sf; }
@@ -428,19 +461,19 @@ export class GameController extends Component {
         refs.buffList = mkLabel('BuffList', H, '', { size: 12, color: '#ffe9a8', bold: false, w: 520, wrap: true });
         placeCenter(refs.buffList.node, 270, 690 + 10);
 
-        // 底部按钮：神话 / 召唤 / 装备
+        // 底部按钮：配方 / 召唤 / 装备
         const sideW = 104, sumW = 210, gap = 22;
         const total = sideW + gap + sumW + gap + sideW;
         const left0 = (L.W - total) / 2;
         const bottomY = L.H - 22;
-        const myth = this.sideButton(H, 'MythButton', left0, bottomY - sideW, 'myth');
-        refs.mythDot = mkNode('MythDot', myth, 18, 18);
-        refs.mythDot.setPosition(sideW / 2 - 6 - 9, sideW / 2 - 6 - 9, 0);
-        const dg = refs.mythDot.addComponent(Graphics);
+        const recipe = this.sideButton(H, 'RecipeButton', left0, bottomY - sideW, 'recipe');
+        refs.recipeDot = mkNode('RecipeDot', recipe, 18, 18);
+        refs.recipeDot.setPosition(sideW / 2 - 6 - 9, sideW / 2 - 6 - 9, 0);
+        const dg = refs.recipeDot.addComponent(Graphics);
         dg.fillColor = hex('#ff3b4a'); dg.circle(0, 0, 9); dg.fill();
         dg.strokeColor = hex('#ffffff'); dg.lineWidth = 2; dg.circle(0, 0, 9); dg.stroke();
-        refs.mythDot.active = false;
-        refs.myth = { x: left0, y: bottomY - sideW, w: sideW, h: sideW };
+        refs.recipeDot.active = false;
+        refs.recipe = { x: left0, y: bottomY - sideW, w: sideW, h: sideW };
 
         const sx = left0 + sideW + gap;
         const sum = mkNode('SummonButton', H, sumW, 118);
@@ -492,7 +525,7 @@ export class GameController extends Component {
         g.fillColor = hex('#fff1a0'); g.circle(cx - r * 0.25, cy + r * 0.3, r * 0.35); g.fill();
     }
 
-    private sideButton(parent: Node, name: string, x: number, y: number, kind: 'myth' | 'bag'): Node {
+    private sideButton(parent: Node, name: string, x: number, y: number, kind: 'recipe' | 'bag'): Node {
         const s = 104;
         const n = mkNode(name, parent, s, s);
         placeTL(n, x, y);
@@ -501,16 +534,17 @@ export class GameController extends Component {
         g.fillColor = hex('#2b3340'); g.roundRect(-s / 2, -s / 2, s, s, 22); g.fill();
         g.fillColor = hex('#4b5566'); g.roundRect(-s / 2 + 5, 0, s - 10, s / 2 - 5, 16); g.fill();
         g.strokeColor = hex('#1b212b'); g.lineWidth = 5; g.roundRect(-s / 2, -s / 2, s, s, 22); g.stroke();
-        if (kind === 'myth') {
-            mkLabel('MythIcon', n, '♛', { size: 40, color: '#ffcf4a', outline: '#8a3a00', outlineW: 2 }).node.setPosition(0, 14, 0);
-            mkLabel('MythText', n, '传奇', { size: 22 }).node.setPosition(0, -26, 0);
+        if (kind === 'recipe') {
+            g.fillColor = hex('#edd1a0'); g.roundRect(-19, -7, 38, 42, 7); g.fill();
+            g.strokeColor = hex('#7f4c33'); g.lineWidth = 3;
+            for (const line of [25, 15, 5]) { g.moveTo(-10, line); g.lineTo(10, line); }
+            g.stroke();
+            mkLabel('RecipeText', n, '配方', { size: 22 }).node.setPosition(0, -26, 0);
         } else {
-            // 背包图标
-            g.fillColor = hex('#0f5a2e'); g.roundRect(-22, -8 - 20, 44, 40, 8); g.fill();
-            g.fillColor = hex('#1f9a52'); g.roundRect(-19, -8 - 17, 38, 34, 6); g.fill();
-            g.fillColor = hex('#3fd07a'); g.roundRect(-19, -8, 38, 17, 6); g.fill();
-            g.strokeColor = hex('#0f5a2e'); g.lineWidth = 3; g.roundRect(-8, 12, 16, 12, 6); g.stroke();
-            g.fillColor = hex('#2b3340'); g.rect(-9, 10, 18, 5); g.fill();
+            const icon = mkNode('BagArtwork', n, 52, 52);
+            icon.setPosition(0, 12, 0);
+            this.hudRefs.bagIcon = icon.addComponent(Sprite);
+            this.hudRefs.bagIcon.sizeMode = Sprite.SizeMode.CUSTOM;
             mkLabel('BagText', n, '装备', { size: 22 }).node.setPosition(0, -30, 0);
         }
         return n;
@@ -587,48 +621,8 @@ export class GameController extends Component {
     // ---------- 面板 ----------
     private buildPanels() {
         const P = this.panels;
-        // 神话面板
-        {
-            const m = this.mask('MythPanel');
-            const rowH = 104, gap = 10;
-            const h = 14 + 44 + 8 + 40 + 10 + 6 * rowH + 5 * gap + 14;
-            const panel = this.panelBox(m, 480, h);
-            const head = mkLabel('Head', panel, '传奇英雄', { size: 28, color: '#ffc17a', align: Label.HorizontalAlign.LEFT, w: 400 });
-            head.node.setPosition(-480 / 2 + 14 + 200, h / 2 - 14 - 22, 0);
-            const close = this.closeButton(panel);
-            close.setPosition(480 / 2 - 14 - 22, h / 2 - 14 - 22, 0);
-            P.mythClose = { node: close };
-            const tip = mkLabel('Tip', panel, '集齐配方中的小兵后，点击「合成」。合成会消耗这些小兵，英雄单独占 1 格。', { size: 15, color: '#ffe9c8', bold: false, w: 452, wrap: true });
-            tip.node.setPosition(0, h / 2 - 14 - 44 - 8 - 16, 0);
-            const rows: any[] = [];
-            const top0 = 14 + 44 + 8 + 40 + 10;
-            for (let k = 0; k < C.heroes.length; k++) {
-                const hero = C.heroes[k];
-                const row = mkNode('MythRow_' + hero.id, panel, 452, rowH);
-                row.setPosition(0, h / 2 - top0 - rowH / 2 - k * (rowH + gap), 0);
-                const rg = row.addComponent(Graphics);
-                rg.fillColor = rgba(255, 255, 255, 0.08); rg.roundRect(-226, -rowH / 2, 452, rowH, 14); rg.fill();
-                const icon = mkNode('Icon', row, 64, 64);
-                icon.setPosition(-226 + 8 + 32, 0, 0);
-                const isp = icon.addComponent(Sprite);
-                isp.sizeMode = Sprite.SizeMode.CUSTOM;
-                isp.trim = false;
-                const name = mkLabel('Name', row, hero.name + ' · ' + hero.title, { size: 20, color: '#ffc17a', align: Label.HorizontalAlign.LEFT, w: 270 });
-                name.node.setPosition(-226 + 8 + 64 + 10 + 135, rowH / 2 - 8 - 14, 0);
-                const stats = mkLabel('Stats', row, hero.trait + '\n' + hero.ultimate.name + ' · ' + hero.ultimate.text + ' · ' + hero.ultimate.cd + '秒', { size: 13, color: '#ffe9c8', bold: false, align: Label.HorizontalAlign.LEFT, w: 270, wrap: true, lh: 16 });
-                ui(stats.node).setAnchorPoint(0.5, 1);
-                stats.node.setPosition(-226 + 8 + 64 + 10 + 135, rowH / 2 - 8 - 28 - 2, 0);
-                const recipe = mkNode('Recipe', row, 270, 24);
-                recipe.setPosition(-226 + 8 + 64 + 10 + 135, -rowH / 2 + 8 + 12, 0);
-                const btn = mkNode('Craft', row, 84, 56);
-                btn.setPosition(226 - 8 - 42, 0, 0);
-                const bg = btn.addComponent(Graphics);
-                btn.addComponent(UIOpacity);
-                mkLabel('CraftText', btn, '合成', { size: 20, color: '#4a2c00' });
-                rows.push({ hero, row, icon: isp, recipe, btn, bg, chips: [] as any[] });
-            }
-            P.myth = m; P.mythRows = rows;
-        }
+        this.recipePanel = this.mask('RecipePanel');
+        this.recipeContent = mkNode('RecipeContent', this.recipePanel);
 
         // 装备背包（底部面板）
         {
@@ -658,7 +652,7 @@ export class GameController extends Component {
             const close = this.closeButton(b);
             close.setPosition(L.W / 2 - 16 - 22, 165 - 10 - 22, 0);
             P.bagClose = close;
-            const tip = mkLabel('Tip', b, '拖动装备到另一件低阶装备上合成高阶装备；拖动装备到上方格子里的英雄身上即可装备。', { size: 14, color: '#ffe9c8', bold: false, w: 508, wrap: true });
+            const tip = mkLabel('Tip', b, '将两件材料装备拖到一起可合成成品装备。拖到英雄身上即可装备。', { size: 14, color: '#ffe9c8', bold: false, w: 508, wrap: true });
             tip.node.setPosition(0, 165 - 10 - 44 - 4 - 10, 0);
             // 10 格，5 列
             const slots: any[] = [];
@@ -674,11 +668,10 @@ export class GameController extends Component {
                 const sg = slot.addComponent(Graphics);
                 const ico = mkNode('Ico', slot, 40, 40);
                 ico.setPosition(0, 9, 0);
-                const ig = ico.addComponent(Graphics);
-                const il = mkLabel('IcoText', ico, '', { size: 20, color: '#1d2430' });
+                const artwork = this.makeEquipmentIcon(ico, 40);
                 const nm = mkLabel('Name', slot, '', { size: 13, bold: false });
                 nm.node.setPosition(0, -25, 0);
-                slots.push({ node: slot, g: sg, ico, ig, il, nm, rect: { x, y: L.H - 330 + y, w: sw, h: sh } });
+                slots.push({ node: slot, g: sg, ico, artwork, nm, rect: { x, y: L.H - 330 + y, w: sw, h: sh } });
             }
             const detail = mkNode('Detail', b, L.W - 32, 44);
             const dg = detail.addComponent(Graphics);
@@ -691,11 +684,10 @@ export class GameController extends Component {
             P.bag = b; P.bagSlots = slots;
             // 拖拽幽灵
             const ghost = mkNode('DragGhost', this.hud, 56, 56);
-            const gg = ghost.addComponent(Graphics);
-            const gl = mkLabel('GhostText', ghost, '', { size: 24, color: '#1d2430' });
+            P.ghostArtwork = this.makeEquipmentIcon(ghost, 56);
             ghost.addComponent(UIOpacity).opacity = 230;
             ghost.active = false;
-            P.ghost = ghost; P.ghostG = gg; P.ghostL = gl;
+            P.ghost = ghost;
         }
 
         // 三选一 buff（Boss 奖励 / 升级奖励）
@@ -976,7 +968,7 @@ export class GameController extends Component {
 
     private drawGuideHero(p: Pen, hero: any, accent: string) {
         const layer = this.guideDetail;
-        const stats = [['攻击力', String(hero.atk)], ['攻击速度', (1 / hero.interval).toFixed(2) + ' 次/秒'], ['射程', hero.range + ' 格']];
+        const stats = [['基础攻击力', String(hero.atk)], ['基础攻速', (1 / hero.interval).toFixed(2) + ' 次/秒'], ['射程', hero.range + ' 格']];
         for (const [i, [name, value]] of stats.entries()) {
             const x = 49 + i * 151;
             p.rrFill(x, 356, 140, 66, 9, hex('#3b303c'));
@@ -988,8 +980,9 @@ export class GameController extends Component {
         this.guideText(layer, hero.trait, 64, 476, 17, '#f5ecdb', 405);
         p.rrFillStroke(49, 509, 442, 82, 10, hex('#432f36'), hex(accent, 0.6), 1.4);
         this.guideText(layer, '大招 · ' + hero.ultimate.name, 64, 532, 20, accent, 275);
-        this.guideText(layer, '冷却 ' + hero.ultimate.cd + ' 秒', 428, 532, 15, '#f7c98e');
-        this.guideText(layer, hero.ultimate.text, 64, 565, 16, '#f5ecdb', 406);
+        this.guideText(layer, hero.ultimate.manaCost + ' 魔力', 430, 532, 15, '#9cddff');
+        this.guideText(layer, hero.ultimate.text, 64, 559, 16, '#f5ecdb', 406);
+        this.guideText(layer, '每次普攻回复 ' + C.heroMana.onAttack + ' 魔力，攒满后自动释放', 64, 579, 13, '#9cddff', 406);
 
         this.guideText(layer, '合成配方', 52, 622, 18, '#f3d7b0', 115);
         this.guideText(layer, '战斗中合成', 438, 622, 14, '#cbb2ab');
@@ -1129,7 +1122,7 @@ export class GameController extends Component {
     private putUnitImage(pool: Pool<UnitSprite>, id: string, x: number, footY: number, maxW: number, maxH: number, alpha = 255): UnitSprite | null {
         const sf = this.frames[id];
         if (!sf) return null; // 图片尚未加载或加载失败：不绘制，也不退回旧的程序绘制圆球
-        const u = this.takeUnit(pool, pool === this.iconPool ? this.panels.myth : this.unitLayer);
+        const u = this.takeUnit(pool, this.unitLayer);
         if (u.id !== id) { u.sprite.spriteFrame = sf; u.id = id; }
         const ow = sf.originalSize.width || sf.rect.width, oh = sf.originalSize.height || sf.rect.height;
         const k = Math.min(maxW / ow, maxH / oh);
@@ -1213,6 +1206,7 @@ export class GameController extends Component {
         const g = this.boardG;
         g.clear();
         const p = new Pen(g);
+        this.drawAttackRange(p);
         for (let i = 0; i < R.CELLS; i++) {
             const r = R.cellRect(i);
             const c = s.cells[i];
@@ -1227,6 +1221,21 @@ export class GameController extends Component {
             if (s.selected === i) {
                 p.rrStroke(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 8, hex('#fff3a0'), 3);
             }
+        }
+    }
+
+    private drawAttackRange(p: Pen) {
+        const s = this.state;
+        if (s.selected == null || this.modalOpen()) return;
+        const units = R.allUnits(s).filter(entry => entry.cell === s.selected);
+        if (!units.length) return;
+        const radius = R.unitStats(s, units[0]).range * L.cell;
+        const fill = hex('#75d8fa', 0.15 / units.length);
+        const outline = hex('#a7eaff', units.length === 1 ? 0.7 : 0.44);
+        for (const entry of units) {
+            const center = R.unitPos(entry);
+            p.circleFill(center.x, center.y, radius, fill);
+            p.circleStroke(center.x, center.y, radius, outline, 1.6);
         }
     }
 
@@ -1316,10 +1325,10 @@ export class GameController extends Component {
         p.ellipseStroke(x, y + 19 * s, 19 * s, 6 * s, rgba(255, 215, 90, 0.9 * alpha / 255), 2.5 * s);
         this.putUnitImage(this.unitPool, hero.heroId, x, y + 20 * s, 46 * s, 46 * s, alpha);
         if (!ghost) {
-            const cd = R.HERO[hero.heroId].ultimate.cd;
-            const progress = Math.max(0, Math.min(1, 1 - ((hero.ultReadyAt ?? this.state.time + cd) - this.state.time) / cd));
-            p.rrFill(x - 14 * s, y + 24 * s, 28 * s, 3.5 * s, 1.5, hex('#402938', alpha / 255));
-            if (progress > 0) p.rrFill(x - 14 * s, y + 24 * s, 28 * s * progress, 3.5 * s, 1.5, hex(progress === 1 ? '#fff3a8' : QUALITY_COLOR.orange, alpha / 255));
+            const cost = R.HERO[hero.heroId].ultimate.manaCost;
+            const progress = (hero.mana ?? 0) / cost;
+            p.rrFill(x - 14 * s, y + 24 * s, 28 * s, 3.5 * s, 1.5, hex('#263448', alpha / 255));
+            if (progress > 0) p.rrFill(x - 14 * s, y + 24 * s, 28 * s * progress, 3.5 * s, 1.5, hex(progress >= 1 ? '#c5f4ff' : '#65baff', alpha / 255));
         }
         // 装备标记
         hero.equips.forEach((it: any, i: number) => {
@@ -1603,9 +1612,9 @@ export class GameController extends Component {
         refs.eliteOpacity.opacity = !unlocked ? 150 : (s.eliteCd > 0 || !!s.elite) ? 190 : 255;
         setText(refs.eliteCd, !unlocked ? '第5波' : s.elite ? '挑战中' : s.eliteCd > 0 ? Math.ceil(s.eliteCd) + 's' : '');
 
-        // 神话红点
+        // 可合成传奇英雄时提示配方入口
         const anyCraft = C.heroes.some((h: any) => R.recipeStatus(s, h.id).ok);
-        refs.mythDot.active = anyCraft;
+        refs.recipeDot.active = anyCraft;
 
         // 等级与经验
         setText(refs.levelText, String(s.level));
@@ -1683,7 +1692,7 @@ export class GameController extends Component {
             if (c.units.length === 3 && d.quality === TOP_QUALITY) info += ' · 最高品质不能再合成';
         } else {
             const d = R.HERO[c.heroId];
-            info = d.name + ' · 传奇 · ' + d.ultimate.name;
+            info = d.name + ' · 魔力 ' + (c.mana ?? 0) + '/' + d.ultimate.manaCost;
             if (c.equips.length === 0) chips.push({ text: '未装备', high: false, k: -1 });
             c.equips.forEach((it: any, k: number) => chips.push({ text: R.itemName(it) + ' ✕', high: it.tier === 'high', k }));
         }
@@ -1778,69 +1787,212 @@ export class GameController extends Component {
 
     private modalOpen(): boolean {
         const P = this.panels;
-        return this.home.active || this.guide.active || P.pause.active || P.end.active || P.buff.active || P.myth.active;
+        return this.home.active || this.guide.active || P.pause.active || P.end.active || P.buff.active || this.recipePanel.active;
     }
 
-    // ---------- 神话 ----------
-    private renderMyth() {
-        const s = this.state;
-        const counts = R.countMinions(s);
-        for (const row of this.panels.mythRows) {
-            const h = row.hero;
-            const sf = this.frames[h.id];
-            if (sf && row.icon.spriteFrame !== sf) {
-                row.icon.spriteFrame = sf;
-                const ow = sf.originalSize.width, oh = sf.originalSize.height;
-                const k = Math.min(60 / ow, 60 / oh);
-                ui(row.icon.node).setContentSize(ow * k, oh * k);
-            }
-            for (const chip of row.recipe.children.slice()) {
-                chip.removeFromParent();
-                chip.destroy();
-            }
-            const st = R.recipeStatus(s, h.id);
-            const entries = Object.entries(h.recipe) as [string, number][];
-            let x = -270 / 2;
-            // 配方靠左
-            entries.forEach(([id, n]) => {
-                const have = counts[id] || 0;
-                const ok = have >= n;
-                const cw = 82;
-                const chip = mkNode('R', row.recipe, cw, 22);
-                chip.setPosition(x + cw / 2, 0, 0);
-                const cg = chip.addComponent(Graphics);
-                cg.fillColor = hex('#2b1a24'); cg.roundRect(-cw / 2, -11, cw, 22, 8); cg.fill();
-                cg.strokeColor = hex(ok ? '#7CFC6A' : '#ff6a6a'); cg.lineWidth = 2; cg.roundRect(-cw / 2, -11, cw, 22, 8); cg.stroke();
-                mkLabel('T', chip, R.MINION[id].name + ' ' + Math.min(have, n) + '/' + n, { size: 14, color: ok ? '#c8ffbf' : '#ffb0b0', bold: false });
-                x += cw + 6;
-            });
-            const enabled = st.ok && s.status === 'playing';
-            const bg: Graphics = row.bg;
-            bg.clear();
-            const w = 84, hh = 56;
-            bg.fillColor = hex('#5e3c00'); bg.roundRect(-w / 2, -hh / 2 - 3, w, hh, 12); bg.fill();
-            bg.fillColor = hex('#f2b21f'); bg.roundRect(-w / 2, -hh / 2, w, hh, 12); bg.fill();
-            bg.fillColor = hex('#ffe27a'); bg.roundRect(-w / 2 + 3, 0, w - 6, hh / 2 - 3, 9); bg.fill();
-            bg.strokeColor = hex('#8a5a00'); bg.lineWidth = 3; bg.roundRect(-w / 2, -hh / 2, w, hh, 12); bg.stroke();
-            row.btn.getComponent(UIOpacity)!.opacity = enabled ? 255 : 150;
-            row.enabled = enabled;
+    // ---------- 配方 ----------
+    private get recipeCount(): number {
+        return this.recipeTab === 'heroes' ? C.heroes.length : EQUIPMENT_RECIPES.length;
+    }
+
+    private recipeIcon(parent: Node, frame: SpriteFrame | undefined, x: number, y: number, size: number) {
+        if (!frame) return;
+        const node = mkNode('RecipeIcon', parent);
+        const sprite = node.addComponent(Sprite);
+        sprite.sizeMode = Sprite.SizeMode.CUSTOM;
+        sprite.trim = false;
+        sprite.spriteFrame = frame;
+        const fit = size / Math.max(frame.originalSize.width, frame.originalSize.height);
+        ui(node).setContentSize(frame.originalSize.width * fit, frame.originalSize.height * fit);
+        placeCenter(node, x, y);
+    }
+
+    private renderRecipes() {
+        const layer = this.recipeContent;
+        for (const child of layer.children.slice()) {
+            child.removeFromParent();
+            child.destroy();
         }
+        this.recipeActions = [];
+        const graphics = layer.getComponent(Graphics) ?? layer.addComponent(Graphics);
+        graphics.clear();
+        const p = new Pen(graphics);
+        const text = (value: string, x: number, y: number, size: number, color?: string, width?: number) =>
+            this.guideText(layer, value, x, y, size, color, width);
+        const button = (id: string, label: string, rect: Rect, selected = false, enabled = true) =>
+            this.guideButton(layer, p, this.recipeActions, id, label, rect, selected, enabled);
+
+        p.rrFillStroke(7, 512, 526, 465, 19, hex('#202d38'), hex('#55697b'), 2);
+        p.rrFill(19, 560, 502, 209, 13, hex('#15212c'));
+        p.rrFill(18, 888, 504, 58, 12, hex('#151f29'));
+        text('配方', 25, 538, 26, '#f3d6a0', 150);
+
+        const isHero = this.recipeTab === 'heroes';
+        const index = this.recipeSelection[this.recipeTab];
+        const counts = isHero ? R.countMinions(this.state) : {};
+        const start = Math.floor(index / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
+        if (!isHero) {
+            text((start / RECIPE_PAGE_SIZE + 1) + ' / ' + Math.ceil(this.recipeCount / RECIPE_PAGE_SIZE), 482, 538, 14, '#a7bccd');
+        }
+        const makeMaterial = (frame: SpriteFrame | undefined, name: string, i: number, ready?: boolean, caption?: string) => {
+            const x = 35 + i * 92;
+            const edge = ready == null ? '#547164' : ready ? '#80d893' : '#606878';
+            p.rrFillStroke(x, 680, 64, 51, 8, hex('#293746'), hex(edge), 1.5);
+            this.recipeIcon(layer, frame, x + 32, 705, 43);
+            if (ready) {
+                p.circleFill(x + 59, 686, 10, hex('#176340'));
+                text('✓', x + 59, 686, 14, '#d7ffca');
+            }
+            text(caption ? name + ' ' + caption : name, x + 32, 745, 13, ready ? '#c5f6bb' : '#e3e7ed');
+            if (i > 0) text('+', x - 14, 704, 18, '#9bb0c1');
+        };
+        const readyCount = (id: string, required: number) => Math.min(counts[id] || 0, required);
+
+        if (isHero) {
+            const hero = C.heroes[index];
+            const materials = Object.entries(hero.recipe) as [string, number][];
+            const canCraft = this.state.status === 'playing' && R.recipeStatus(this.state, hero.id).ok;
+            this.recipeIcon(layer, this.frames[hero.id], 68, 612, 78);
+            text(hero.name + ' · ' + hero.title, 122, 584, 22, '#ffc17a', 375);
+            text('基础攻击力 ' + hero.atk + '   基础攻速 ' + (1 / hero.interval).toFixed(2) + ' 次/秒   射程 ' + hero.range + ' 格', 123, 610, 14, '#c1d6e3', 380);
+            text(hero.trait, 123, 634, 15, '#edf1f0', 380);
+            text(hero.ultimate.name + ' · ' + hero.ultimate.manaCost + ' 魔力 · ' + hero.ultimate.text, 123, 657, 14, '#a9dfff', 380);
+            materials.forEach(([id, needed], i) => {
+                const have = readyCount(id, needed);
+                makeMaterial(this.frames[id], R.MINION[id].name, i, have >= needed, have + '/' + needed);
+            });
+            button('craft', '合成英雄', { x: 355, y: 694, w: 148, h: 42 }, canCraft, canCraft);
+        } else {
+            const recipe = EQUIPMENT_RECIPES[index];
+            const [first, second] = recipe.materials;
+            this.recipeIcon(layer, this.equipmentFrames[EQUIPMENT_MATERIALS.length + index], 68, 612, 78);
+            text(recipe.name, 122, 584, 22, '#ffc17a', 340);
+            text(recipe.effect, 123, 620, 16, '#edf1f0', 375);
+            if (!recipe.random) {
+                text(EQUIPMENT_MATERIALS[first].bonus + ' · ' + EQUIPMENT_MATERIALS[second].bonus, 123, 656, 14, '#a9dfff', 375);
+            }
+            recipe.materials.forEach((id, i) => makeMaterial(this.equipmentFrames[id], EQUIPMENT_MATERIALS[id].name, i));
+            text('装备配方预览', 435, 716, 15, '#a7bccd');
+        }
+
+        for (let i = start; i < Math.min(this.recipeCount, start + RECIPE_PAGE_SIZE); i++) {
+            const x = 49 + (i - start) * 74;
+            const rect = { x, y: 784, w: 68, h: 87 };
+            const chosen = index === i;
+            p.rrFillStroke(x, rect.y, rect.w, rect.h, 9, hex(chosen ? '#314958' : '#182530'), hex(chosen ? '#e6c283' : '#435769'), chosen ? 2 : 1);
+            const hero = isHero ? C.heroes[i] : null;
+            const frame = hero ? this.frames[hero.id] : this.equipmentFrames[EQUIPMENT_MATERIALS.length + i];
+            this.recipeIcon(layer, frame, x + 34, 813, 48);
+            text(hero?.name ?? EQUIPMENT_RECIPES[i].name, x + 34, 844, 12, '#edf0f5');
+            if (hero) {
+                const materials = Object.entries(hero.recipe) as [string, number][];
+                const total = materials.reduce((sum, [, needed]) => sum + needed, 0);
+                const have = materials.reduce((sum, [id, needed]) => sum + readyCount(id, needed), 0);
+                text(have + '/' + total, x + 34, 860, 11, have === total ? '#a7efa0' : '#afc2d1');
+            }
+            this.recipeActions.push({ id: 'select:' + i, rect });
+        }
+        if (!isHero) {
+            button('previous', '‹', { x: 12, y: 801, w: 30, h: 46 }, false, start > 0);
+            button('next', '›', { x: 498, y: 801, w: 30, h: 46 }, false, start + RECIPE_PAGE_SIZE < this.recipeCount);
+        }
+        button('close', '×', { x: 25, y: 897, w: 43, h: 40 });
+        button('heroes', '传奇英雄', { x: 80, y: 897, w: 207, h: 40 }, isHero);
+        button('equipment', '装备', { x: 299, y: 897, w: 211, h: 40 }, !isHero);
+    }
+
+    private recipeActionAt(point: { x: number; y: number }): string | null {
+        return this.recipeActions.find(action => inRect(point, action.rect))?.id ?? null;
+    }
+
+    private handleRecipeAction(action: string) {
+        if (action === 'close') {
+            this.recipePanel.active = false;
+            return;
+        }
+        if (action === 'heroes' || action === 'equipment') {
+            if (this.recipeTab === action) return;
+            this.recipeTab = action;
+        } else if (action.startsWith('select:')) {
+            this.recipeSelection[this.recipeTab] = Number(action.slice(7));
+        } else if (action === 'previous' || action === 'next') {
+            const index = this.recipeSelection[this.recipeTab];
+            const last = Math.floor((this.recipeCount - 1) / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
+            const step = action === 'next' ? RECIPE_PAGE_SIZE : -RECIPE_PAGE_SIZE;
+            const start = Math.floor(index / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
+            this.recipeSelection[this.recipeTab] = Math.min(last, Math.max(0, start + step));
+        } else if (action === 'craft' && this.recipeTab === 'heroes') {
+            const hero = C.heroes[this.recipeSelection.heroes];
+            const result = R.craftHero(this.state, hero.id);
+            if (result.ok) this.toast('合成英雄：' + hero.name);
+        }
+        this.renderRecipes();
     }
 
     // ---------- 装备背包 ----------
+    private makeEquipmentIcon(parent: Node, size: number): EquipmentIcon {
+        const background = parent.addComponent(Graphics);
+        const parts = [0, 1].map(i => {
+            const node = mkNode('Material' + i, parent, size, size);
+            const sprite = node.addComponent(Sprite);
+            sprite.sizeMode = Sprite.SizeMode.CUSTOM;
+            const label = mkLabel('Symbol', node, '', { size: 16, color: '#fff3d6' });
+            return { sprite, label };
+        });
+        return { background, parts, size };
+    }
+
+    private paintEquipmentIcon(icon: EquipmentIcon, item: any) {
+        const { background, parts, size } = icon;
+        const high = item.tier === 'high';
+        const ids: string[] = high ? item.parts : [item.base];
+        const matches: Record<string, string> = { e_bow: '弓', e_stone: '魔石', e_energy: '魔石' };
+        const artwork = ids.map(id => {
+            const name = matches[id] ?? R.EQUIP[id]?.name;
+            const index = EQUIPMENT_MATERIALS.findIndex(material => material.name === name);
+            return this.equipmentFrames[index];
+        });
+        background.clear();
+        if (high || !artwork[0]) {
+            background.fillColor = hex(high ? '#8b2830' : '#32764b');
+            background.roundRect(-size / 2, -size / 2, size, size, 6); background.fill();
+            background.strokeColor = hex('#d4a350'); background.lineWidth = 1.5;
+            background.roundRect(-size / 2 + 1, -size / 2 + 1, size - 2, size - 2, 5); background.stroke();
+        }
+        const partSize = high ? size * 0.46 : size;
+        parts.forEach(({ sprite, label }, i) => {
+            const node = sprite.node;
+            node.active = i < ids.length;
+            if (!node.active) return;
+            sprite.spriteFrame = artwork[i] ?? null;
+            ui(node).setContentSize(partSize, partSize);
+            node.setPosition(high ? (i === 0 ? -1 : 1) * partSize / 2 : 0, 0, 0);
+            label.node.active = !artwork[i];
+            if (label.node.active) {
+                label.fontSize = Math.round(partSize * 0.55);
+                label.lineHeight = label.fontSize + 4;
+                setText(label, R.EQUIP[ids[i]]?.icon ?? '');
+            }
+        });
+    }
+
     private fmt(v: number) { return Math.round(v * 100) / 100; }
     private itemDesc(it: any) {
         if (!it) return '';
-        if (it.tier === 'low') return R.EQUIP[it.base].name + '（低阶）：' + R.EQUIP[it.base].desc;
+        if (it.tier === 'low') return R.EQUIP[it.base].name + '（材料装备） ' + R.EQUIP[it.base].desc;
         const st = R.itemStats(it);
         const parts: string[] = [];
-        if (st.atk) parts.push('攻击 +' + this.fmt(st.atk));
-        if (st.aspd) parts.push('攻速 +' + this.fmt(st.aspd * 100) + '%');
+        if (st.baseAtkBonus) parts.push('基础攻击力加成 +' + this.fmt(st.baseAtkBonus * 100) + '%');
+        if (st.atk) parts.push('攻击力 +' + this.fmt(st.atk));
+        if (st.atkBonus) parts.push('整体攻击力 +' + this.fmt(st.atkBonus * 100) + '%');
+        if (st.baseAspdBonus) parts.push('基础攻速加成 +' + this.fmt(st.baseAspdBonus * 100) + '%');
+        if (st.aspdFlat) parts.push('攻速 +' + this.fmt(st.aspdFlat) + ' 次/秒');
+        if (st.aspd) parts.push('整体攻速 +' + this.fmt(st.aspd * 100) + '%');
         if (st.range) parts.push('射程 +' + this.fmt(st.range));
         if (st.boss) parts.push('对 Boss 和精英伤害 +' + this.fmt(st.boss * 100) + '%');
         if (st.effect) parts.push('效果 +' + this.fmt(st.effect * 100) + '%');
         if (st.bounty) parts.push('每次击杀 +' + this.fmt(st.bounty) + ' 金币');
-        return R.itemName(it) + '（高阶）：' + parts.join('，') + '；词条【' + R.AFFIX[it.affix].name + '】' + R.AFFIX[it.affix].desc;
+        return R.itemName(it) + '（成品装备） ' + parts.join('，') + ' · 【' + R.AFFIX[it.affix].name + '】' + R.AFFIX[it.affix].desc;
     }
     private drawSlot(slot: any, it: any, sel: boolean, drop: boolean) {
         const g: Graphics = slot.g;
@@ -1851,14 +2003,8 @@ export class GameController extends Component {
         slot.ico.active = !!it;
         slot.nm.node.active = !!it;
         if (!it) return;
-        const ig: Graphics = slot.ig;
-        ig.clear();
-        const high = it.tier === 'high';
-        ig.fillColor = hex(high ? '#ff9f2e' : '#cfe8ff'); ig.roundRect(-20, -20, 40, 40, 10); ig.fill();
-        if (high) { ig.fillColor = hex('#ffd27a'); ig.roundRect(-18, 0, 36, 18, 8); ig.fill(); }
-        ig.strokeColor = hex(high ? '#a85a00' : '#5a8fc4'); ig.lineWidth = 2; ig.roundRect(-20, -20, 40, 40, 10); ig.stroke();
-        setText(slot.il, high ? '高' : R.EQUIP[it.base].icon);
-        setText(slot.nm, high ? '高阶装备' : R.EQUIP[it.base].name);
+        this.paintEquipmentIcon(slot.artwork, it);
+        setText(slot.nm, it.tier === 'high' ? '成品装备' : R.EQUIP[it.base].name);
     }
     private renderBag() {
         const s = this.state;
@@ -1871,14 +2017,7 @@ export class GameController extends Component {
         if (this.bagSel != null && s.bag[this.bagSel]) setText(P.bagDetail, this.itemDesc(s.bag[this.bagSel]));
     }
     private drawGhost(it: any) {
-        const P = this.panels;
-        const g: Graphics = P.ghostG;
-        const high = it.tier === 'high';
-        g.clear();
-        g.fillColor = hex(high ? '#ff9f2e' : '#cfe8ff'); g.roundRect(-28, -28, 56, 56, 12); g.fill();
-        if (high) { g.fillColor = hex('#ffd27a'); g.roundRect(-25, 0, 50, 25, 10); g.fill(); }
-        g.strokeColor = hex(high ? '#a85a00' : '#5a8fc4'); g.lineWidth = 3; g.roundRect(-28, -28, 56, 56, 12); g.stroke();
-        setText(P.ghostL, high ? '高' : R.EQUIP[it.base].icon);
+        if (it) this.paintEquipmentIcon(this.panels.ghostArtwork, it);
     }
 
     // ---------- buff ----------
@@ -1936,11 +2075,14 @@ export class GameController extends Component {
         P.end.active = false;
         P.pause.active = false;
         P.buff.active = false;
-        P.myth.active = false;
+        this.recipePanel.active = false;
+        this.recipeTab = 'heroes';
+        this.recipeSelection = { heroes: 0, equipment: 0 };
+        this.recipeTouchX = null;
         P.bag.active = false;
         P.ghost.active = false;
         this.hideToast();
-        this.mythOpen = false; this.bagOpen = false;
+        this.bagOpen = false;
         this.ptr = null; this.bdrag = null; this.bagSel = null;
         this.state.selected = null;
         this.view.dragFrom = null; this.view.dragPos = null; this.view.dropTarget = null;
@@ -1974,6 +2116,7 @@ export class GameController extends Component {
         const P = this.panels;
         const s = this.state;
         this.touchUI = null;
+        this.recipeTouchX = null;
 
         // 模态面板
         if (this.guide.active) { this.touchUI = this.guideActionAt(p); return; }
@@ -1996,9 +2139,9 @@ export class GameController extends Component {
             for (const card of P.buffCards) if (card.node.active && inRect(p, this.nodeRect(card.node))) { this.touchUI = 'buff:' + card.id; return; }
             return;
         }
-        if (P.myth.active) {
-            if (inRect(p, this.nodeRect(P.mythClose.node))) { this.touchUI = 'mythClose'; return; }
-            for (const row of P.mythRows) if (row.enabled && inRect(p, this.nodeRect(row.btn))) { this.touchUI = 'craft:' + row.hero.id; return; }
+        if (this.recipePanel.active) {
+            this.touchUI = this.recipeActionAt(p);
+            if (this.recipeTab === 'equipment' && inRect(p, RECIPE_RAIL)) this.recipeTouchX = p.x;
             return;
         }
 
@@ -2026,7 +2169,7 @@ export class GameController extends Component {
         const refs = this.hudRefs;
         if (inRect(p, refs.pause)) { this.touchUI = 'pause'; return; }
         if (inRect(p, refs.elite)) { this.touchUI = 'elite'; return; }
-        if (inRect(p, refs.myth)) { this.touchUI = 'myth'; return; }
+        if (inRect(p, refs.recipe)) { this.touchUI = 'recipe'; return; }
         if (inRect(p, refs.summon)) { this.touchUI = 'summon'; return; }
         if (inRect(p, refs.bag)) { this.touchUI = 'bag'; return; }
 
@@ -2087,6 +2230,18 @@ export class GameController extends Component {
             if (action && this.homeActions.some(item => item.id === action && inRect(p, item.rect))) this.handleUI(action);
             return;
         }
+        if (this.recipePanel.active && !P.end.active && !P.pause.active && !P.buff.active) {
+            const action = this.touchUI;
+            const swipeStart = this.recipeTouchX;
+            this.touchUI = null;
+            this.recipeTouchX = null;
+            if (swipeStart !== null && Math.abs(p.x - swipeStart) > 36) {
+                this.handleRecipeAction(p.x < swipeStart ? 'next' : 'previous');
+            } else if (action && action === this.recipeActionAt(p)) {
+                this.handleRecipeAction(action);
+            }
+            return;
+        }
         if (this.bdrag) {
             const d = this.bdrag; this.bdrag = null;
             P.ghost.active = false;
@@ -2103,7 +2258,7 @@ export class GameController extends Component {
                 if (j !== d.slot) {
                     if (s.bag[j]) {
                         const res = R.mergeBag(s, d.slot, j);
-                        if (res.ok) { this.bagSel = j; this.toast('合成高阶装备'); }
+                        if (res.ok) { this.bagSel = j; this.toast('合成成品装备'); }
                     } else {
                         // 拖到空格：整理位置
                         s.bag[j] = s.bag[d.slot];
@@ -2146,6 +2301,7 @@ export class GameController extends Component {
         this.view.dragFrom = null; this.view.dropTarget = null; this.view.dragPos = null; this.ptr = null;
         if (this.bdrag) { this.bdrag = null; this.panels.ghost.active = false; }
         this.touchUI = null;
+        this.recipeTouchX = null;
         void ev;
     }
 
@@ -2182,14 +2338,6 @@ export class GameController extends Component {
             P.buff.active = false;
             return;
         }
-        if (a === 'mythClose') { P.myth.active = false; this.mythOpen = false; return; }
-        if (a.startsWith('craft:')) {
-            const id = a.slice(6);
-            const res = R.craftHero(s, id);
-            if (res.ok) { this.toast('合成英雄：' + R.HERO[id].name); this.renderMyth(); }
-            else if (res.reason) this.toast(res.reason);
-            return;
-        }
         if (a === 'bagClose') { P.bag.active = false; this.bagOpen = false; return; }
         if (a === 'merge') {
             if (s.selected == null) return;
@@ -2224,11 +2372,13 @@ export class GameController extends Component {
             R.callElite(s);
             return;
         }
-        if (a === 'myth') {
+        if (a === 'recipe') {
             if (!this.started) return;
-            s.selected = null; this.updateCellActions();
-            this.renderMyth();
-            P.myth.active = true; this.mythOpen = true;
+            s.selected = null;
+            this.recipePanel.active = true;
+            this.updateCellActions();
+            this.recipeSig = '';
+            this.renderRecipes();
             return;
         }
         if (a === 'summon') {
@@ -2274,9 +2424,9 @@ export class GameController extends Component {
         this.drawMonsters();
         this.drawEffects();
         this.updateHud();
-        if (this.panels.myth.active) {
-            const sig = JSON.stringify(R.countMinions(s)) + s.status + (this.artReady ? '1' : '0');
-            if (sig !== this.mythSig) { this.mythSig = sig; this.renderMyth(); }
+        if (this.recipePanel.active && this.recipeTab === 'heroes') {
+            const sig = JSON.stringify(R.countMinions(s)) + s.status;
+            if (sig !== this.recipeSig) { this.recipeSig = sig; this.renderRecipes(); }
         }
         if (this.panels.bag.active && !this.bdrag) {
             const sig = s.bag.map((b: any) => (b ? b.uid : 0)).join(',') + '|' + this.bagSel;
