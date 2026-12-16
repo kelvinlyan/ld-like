@@ -1,4 +1,5 @@
 const R = require('./compiled/Logic.js');
+const { battleEquipmentArtwork, equipmentDesignDescription } = require('./compiled/EquipmentRecipes.js');
 const C = R.CONFIG;
 let pass = 0, fail = 0;
 function ok(cond, msg) { if (cond) { pass++; } else { fail++; console.log('FAIL:', msg); } }
@@ -10,10 +11,12 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
 {
   const s = fresh();
   s.cells.fill(null);
-  const a = R.summon(s, 'w_bow'); ok(s.cells[a.cell].units.length === 1 && !a.joined, 'first summon empty');
+  const a = R.summon(s, 'w_bow'); ok(a.cell === 0 && s.cells[0].units.length === 1 && !a.joined, 'first summon uses top-left');
   const b = R.summon(s, 'w_bow'); ok(b.cell === a.cell && s.cells[a.cell].units.length === 2, 'join same');
   R.summon(s, 'w_bow'); ok(s.cells[a.cell].units.length === 3, 'join to 3');
-  const d = R.summon(s, 'w_bow'); ok(d.cell !== a.cell && !d.joined, 'full stack -> empty cell');
+  const d = R.summon(s, 'w_bow'); ok(d.cell === 6 && !d.joined, 'prefer the next row in the leftmost column');
+  ok(R.summon(s, 'w_fire').cell === 12, 'fill the bottom of the leftmost column before moving right');
+  ok(R.summon(s, 'w_axe').cell === 1, 'next column starts with its top cell');
   // 多个未满格子，并入数量最多的
   s.cells.fill(null);
   put(s, 2, 'b_ice', 1); put(s, 9, 'b_ice', 2);
@@ -78,6 +81,22 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   const r = R.sellMinion(s, 0); ok(r.price === 14 && s.gold === 14 && s.cells[0].units.length === 1, 'sell one blue');
   s.cells[1] = { kind: 'hero', heroId: 'h_ranger', uid: 999, cd: 0, silence: 0, attacks: 0, equips: [] };
   ok(!R.sellMinion(s, 1).ok && s.cells[1], 'hero cannot be sold');
+}
+{
+  const s = fresh(); s.cells.fill(null); s.gold = 0;
+  put(s, 0, 'w_axe', 3); put(s, 1, 'w_axe', 3);
+  put(s, 2, 'w_axe', 2); put(s, 3, 'w_axe', 1);
+  put(s, 4, 'w_bow', 1);
+  const donor = s.cells[3].units[0];
+  donor.cd = 0.5;
+  R.sellMinion(s, 0);
+  ok(s.cells[0].units[2] === donor && donor.cd === 0.5 && !s.cells[3], 'refill a sold full stack and free the single-unit donor cell');
+  ok(s.gold === 8 && s.cells[1].units.length === 3 && s.cells[2].units.length === 2 && s.cells[4].units.length === 1, 'sell pays once and leaves other stacks alone');
+  R.sellMinion(s, 0);
+  ok(s.cells[0].units.length === 3 && s.cells[2].units.length === 1, 'a two-unit stack can donate one minion');
+  R.sellMinion(s, 2);
+  R.sellMinion(s, 0);
+  ok(s.cells[0].units.length === 2 && s.cells[1].units.length === 3, 'a full donor stack is never split');
 }
 // 英雄合成
 {
@@ -226,11 +245,29 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   run(ride.s, 1.3);
   ok(first.hp === 100000 - 190 * 3.3 && next.hp === first.hp && ride.s.heroEffects.length === 0, 'thunder carriage turns the corner and hits each enemy once');
 }
+// 同格小兵的普攻从格子中心判定，立绘站位仍可错开。
+{
+  const s = fresh();
+  s.cells.fill(null);
+  s.waveQueue = [];
+  put(s, 0, 'w_axe', 2);
+  const corner = R.PATH.segs[0].len;
+  const m = R.spawnMonster(s, { type: 'normal', hp: 1000, wave: 1 });
+  m.speedMul = 0;
+  m.dist = corner;
+  R.update(s, 0.05);
+  ok(m.hp === 1000, 'both thieves ignore an enemy outside the cell-centered 1.5-tile radius');
+  m.dist = corner - 6;
+  R.update(s, 0.05);
+  ok(m.hp === 972, 'both thieves attack an enemy inside the cell-centered radius');
+}
 // 波次与 Boss
 {
   const s = fresh();
   const n = R.waveCount(1);
   ok(C.waves.interval === 20 && C.waves.spawnWindow === 15, 'wave duration and spawn window');
+  const centerGap = R.PATH.total / C.waves.lapSeconds * C.waves.spawnWindow / (n - 1);
+  ok(centerGap >= 30 && centerGap <= 38, 'ordinary monsters spawn about one body length apart');
   ok(s.waveQueue.length === n && s.waveQueue[0].t === 0 && s.waveQueue[n - 1].t === 15, 'spawns span the entire first 15 seconds');
   for (let i = 0; i < 149; i++) R.update(s, 0.1);
   ok(s.monsters.length === n - 1, 'last monster waits for the end of the spawn window');
@@ -291,6 +328,7 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   const s = fresh(6); s.cells.fill(null);
   ok(!R.callElite(s).ok, 'elite locked before wave 5');
   s.monsters = []; R.startWave(s, 5);
+  s.waveQueue = []; s.barPaused = true; // Isolate the elite timer from normal-wave pressure.
   ok(R.callElite(s).ok && s.elite && s.eliteCd === 40, 'elite called, cd starts');
   ok(!R.callElite(s).ok, 'no second elite');
   run(s, 20.5);
@@ -324,6 +362,23 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
   ok(!R.equipFromBag(s, 3, 0).ok && s.cells[0].equips.length === 2, 'max 2');
   const st = R.unitStats(s, { cell: 0, unit: s.cells[0], def: R.HERO.h_ranger, hero: true });
   ok(st.atk > 80, 'equipment raises attack ' + st.atk);
+}
+// 装备名称跟随图标，出售只移除选中的装备并结算一次。
+{
+  const s = fresh();
+  s.bag[0] = R.makeLowEquip(s, 'e_bow');
+  const ring = { uid: s.nextUid++, tier: 'high', parts: ['e_energy', 'e_scope'], affix: 'crit' };
+  const shield = R.makeLowEquip(s, 'e_bounty');
+  s.bag[2] = ring;
+  s.bag[5] = shield;
+  ok(R.itemName(s.bag[0]) === '弓' && R.itemName(ring) === '晨辉魔戒', 'names follow material and recipe artwork');
+  ok(equipmentDesignDescription(battleEquipmentArtwork(shield)) === '受到控制的持续时间缩短 20%', 'shield uses the material design description');
+  ok(equipmentDesignDescription(battleEquipmentArtwork(ring)) === '技能触发概率 +2%，大招消耗 −5 魔力\n每波开始时回复 10 点魔力。', 'ring displays inherited bonuses and the recipe effect');
+  const gold = s.gold;
+  ok(R.sellEquipment(s, 0).gold === 100 && s.gold === gold + 100, 'selling material pays 100 gold');
+  ok(s.bag[0] === ring && s.bag[1] === shield && s.bag.slice(2).every(item => item === null) && s.bag.length === C.rules.bagSize, 'sale packs the remaining equipment in order');
+  ok(!R.sellEquipment(s, 5).ok && s.gold === gold + 100 && R.bagCount(s) === 2, 'cannot sell an empty slot');
+  ok(R.sellEquipment(s, 0).gold === 100 && s.bag[0] === shield && R.bagCount(s) === 1 && s.gold === gold + 200, 'selling finished equipment pays 100 gold and shifts the next item forward');
 }
 // 基础倍率只放大初始属性，整体倍率在固定加成之后结算。
 {
@@ -369,6 +424,7 @@ function run(s, sec, step) { step = step || 0.05; for (let t = 0; t < sec && s.s
 // 怪物绕圈：一直循环
 {
   const s = fresh(10); s.cells.fill(null);
+  s.waveQueue = []; s.barPaused = true;
   s.monsters = []; R.spawnMonster(s, { type: 'normal', hp: 1e9, wave: 1 });
   run(s, 40);
   ok(s.monsters[0] && s.monsters[0].alive && s.monsters[0].dist > R.PATH.total * 2, 'monster keeps circling');

@@ -4,7 +4,7 @@ export const EQUIPMENT_MATERIALS = [
     { name: '弓', bonus: '暴击率 +5%' },
     { name: '戒指', bonus: '技能触发概率 +2%' },
     { name: '魔石', bonus: '大招消耗 −5 魔力' },
-    { name: '盾', bonus: '受控时间 −20%' },
+    { name: '盾', bonus: '受到控制的持续时间缩短 20%' },
 ] as const;
 
 interface EquipmentRecipe {
@@ -40,3 +40,28 @@ export const EQUIPMENT_RECIPES: readonly EquipmentRecipe[] = [
     { name: '疾行战旗', materials: [4, 5], effect: '自身横向相邻单位的基础攻速加成 +10%。' },
     { name: '磐石双盾', materials: [5, 5], effect: '免疫控制，每波最多触发 1 次。' },
 ];
+
+// Current battle equipment uses these artwork entries and keeps its existing effects.
+const battleMaterialIndex: Readonly<Partial<Record<string, number>>> = {
+    e_stone: 0, e_feather: 1, e_bow: 2, e_scope: 3, e_energy: 4, e_bounty: 5,
+};
+
+export function battleEquipmentArtwork(item: { tier: string; base?: string; parts?: readonly string[] }) {
+    if (item.tier === 'low') return battleMaterialIndex[item.base ?? ''] ?? -1;
+    const [first, second] = (item.parts ?? []).map(id => battleMaterialIndex[id]);
+    const recipe = EQUIPMENT_RECIPES.findIndex(({ materials: [a, b] }) =>
+        (a === first && b === second) || (a === second && b === first));
+    return recipe < 0 ? -1 : EQUIPMENT_MATERIALS.length + recipe;
+}
+
+export function equipmentDesignDescription(artwork: number): string {
+    const material = EQUIPMENT_MATERIALS[artwork];
+    if (material) return material.bonus;
+    const recipe = EQUIPMENT_RECIPES[artwork - EQUIPMENT_MATERIALS.length];
+    if (!recipe) return '';
+    const [first, second] = recipe.materials;
+    const inherited = first === second
+        ? EQUIPMENT_MATERIALS[first].bonus + '（×2）'
+        : [EQUIPMENT_MATERIALS[first].bonus, EQUIPMENT_MATERIALS[second].bonus].join('，');
+    return inherited + '\n' + recipe.effect;
+}

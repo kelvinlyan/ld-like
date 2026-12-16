@@ -30,6 +30,7 @@ const CONFIG = {
         waveGoldBase: 20,
         waveGoldPerWave: 2, // 每波金币 = 20 + 2 × 波次，波次开始时获得
         sellPrice: { white: 8, green: 14, blue: 20, purple: 26 },
+        equipmentSellPrice: 100, // 暂定，材料和成品同价
     },
     meta: {
         pointsPerLevel: 20,
@@ -42,10 +43,10 @@ const CONFIG = {
         monsterCap: 50,
         lapSeconds: 16,
         counts: [
-            { from: 1, to: 4, count: 6 },
-            { from: 5, to: 9, count: 8 },
-            { from: 11, to: 19, count: 10 },
-            { from: 21, to: 29, count: 12 },
+            { from: 1, to: 4, count: 39 },
+            { from: 5, to: 9, count: 41 },
+            { from: 11, to: 19, count: 43 },
+            { from: 21, to: 29, count: 45 },
         ],
         hpBase: 30,
         hpPerWave: 10, // 普通怪生命 = 30 + 10 × (w − 1)
@@ -78,17 +79,17 @@ const CONFIG = {
     minions: [
         // 配置 ID 继续用于存量资源和英雄配方。
         { id: 'w_bow', name: '枝芽', quality: 'white', atk: 10, interval: 1.0, range: 3.5, trait: '单体', kind: 'bow' },
-        { id: 'w_axe', name: '盗贼', quality: 'white', atk: 14, interval: 1.3, range: 2.5, trait: '单体', kind: 'dagger' },
-        { id: 'w_fire', name: '煤团', quality: 'white', atk: 8, interval: 1.1, range: 3.0, trait: '溅射周围 0.8 格，50% 伤害', kind: 'ember', splash: { radius: 0.8, pct: 0.5 } },
+        { id: 'w_axe', name: '盗贼', quality: 'white', atk: 14, interval: 1.3, range: 1.5, trait: '单体', kind: 'dagger' },
+        { id: 'w_fire', name: '煤团', quality: 'white', atk: 8, interval: 1.1, range: 2.5, trait: '溅射周围 0.8 格，50% 伤害', kind: 'ember', splash: { radius: 0.8, pct: 0.5 } },
         { id: 'b_ice', name: '冰蹼', quality: 'green', atk: 20, interval: 1.0, range: 3.5, trait: '命中减速 20%，1.5 秒', kind: 'iceBow', slow: { pct: 0.2, duration: 1.5 } },
-        { id: 'b_hammer', name: '柳钉', quality: 'green', atk: 30, interval: 1.4, range: 2.5, trait: '单体', kind: 'hammer' },
-        { id: 'b_thunder', name: '响纸', quality: 'green', atk: 18, interval: 1.1, range: 3.2, trait: '连锁 1 个额外目标，50% 伤害', kind: 'rune', chain: { count: 1, pct: 0.5 } },
-        { id: 'p_frost', name: '霜扇', quality: 'blue', atk: 36, interval: 1.0, range: 3.8, trait: '范围减速 25%，2 秒', kind: 'fan', slow: { pct: 0.25, duration: 2, radius: 1.0 } },
-        { id: 'p_cross', name: '凿甲', quality: 'blue', atk: 48, interval: 1.2, range: 4.0, trait: '对 Boss 和精英伤害 +25%', kind: 'cross', bossBonus: 0.25 },
-        { id: 'p_blast', name: '角炉', quality: 'blue', atk: 40, interval: 1.2, range: 3.2, trait: '溅射周围 1.2 格，60% 伤害', kind: 'fire', splash: { radius: 1.2, pct: 0.6 } },
-        { id: 'o_wind', name: '逐岚', quality: 'purple', atk: 62, interval: 0.7, range: 4.0, trait: '单体', kind: 'galeBow' },
-        { id: 'o_mount', name: '镇岳', quality: 'purple', atk: 100, interval: 1.5, range: 2.8, trait: '单体', kind: 'shield' },
-        { id: 'o_star', name: '星晷', quality: 'purple', atk: 70, interval: 1.1, range: 3.6, trait: '溅射周围 1.6 格，70% 伤害', kind: 'star', splash: { radius: 1.6, pct: 0.7 } },
+        { id: 'b_hammer', name: '柳钉', quality: 'green', atk: 30, interval: 1.4, range: 1.5, trait: '单体', kind: 'hammer' },
+        { id: 'b_thunder', name: '响纸', quality: 'green', atk: 18, interval: 1.1, range: 2.5, trait: '连锁 1 个额外目标，50% 伤害', kind: 'rune', chain: { count: 1, pct: 0.5 } },
+        { id: 'p_frost', name: '霜扇', quality: 'blue', atk: 36, interval: 1.0, range: 2.5, trait: '范围减速 25%，2 秒', kind: 'fan', slow: { pct: 0.25, duration: 2, radius: 1.0 } },
+        { id: 'p_cross', name: '凿甲', quality: 'blue', atk: 48, interval: 1.2, range: 3.5, trait: '对 Boss 和精英伤害 +25%', kind: 'cross', bossBonus: 0.25 },
+        { id: 'p_blast', name: '角炉', quality: 'blue', atk: 40, interval: 1.2, range: 1.5, trait: '溅射周围 1.2 格，60% 伤害', kind: 'fire', splash: { radius: 1.2, pct: 0.6 } },
+        { id: 'o_wind', name: '逐岚', quality: 'purple', atk: 62, interval: 0.7, range: 3.5, trait: '单体', kind: 'galeBow' },
+        { id: 'o_mount', name: '镇岳', quality: 'purple', atk: 100, interval: 1.5, range: 1.5, trait: '单体', kind: 'shield' },
+        { id: 'o_star', name: '星晷', quality: 'purple', atk: 70, interval: 1.1, range: 2.5, trait: '溅射周围 1.6 格，70% 伤害', kind: 'star', splash: { radius: 1.6, pct: 0.7 } },
     ],
     heroMana: { onAttack: 5 },
     heroes: [

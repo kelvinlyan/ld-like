@@ -8,7 +8,7 @@ import {
 } from 'cc';
 import R from './game/Logic';
 import { GUIDE_LEVELS, GuideEntry, MINION_GUIDE, guideStats } from './game/MinionGuide';
-import { EQUIPMENT_ATLAS, EQUIPMENT_MATERIALS, EQUIPMENT_RECIPES } from './game/EquipmentRecipes';
+import { battleEquipmentArtwork, equipmentDesignDescription, EQUIPMENT_ATLAS, EQUIPMENT_MATERIALS, EQUIPMENT_RECIPES } from './game/EquipmentRecipes';
 
 const { ccclass } = _decorator;
 
@@ -69,11 +69,6 @@ interface MinionUnit {
 interface Rect { x: number; y: number; w: number; h: number; }
 interface MenuAction { id: string; rect: Rect; }
 interface GuidePortrait { sprite: Sprite; id: string; size: number; }
-interface EquipmentIcon {
-    background: Graphics;
-    parts: { sprite: Sprite; label: Label }[];
-    size: number;
-}
 type RecipeTab = 'heroes' | 'equipment';
 const RECIPE_PAGE_SIZE = 6;
 const RECIPE_RAIL: Rect = { x: 10, y: 778, w: 520, h: 96 };
@@ -654,10 +649,10 @@ export class GameController extends Component {
             P.bagClose = close;
             const tip = mkLabel('Tip', b, '将两件材料装备拖到一起可合成成品装备。拖到英雄身上即可装备。', { size: 14, color: '#ffe9c8', bold: false, w: 508, wrap: true });
             tip.node.setPosition(0, 165 - 10 - 44 - 4 - 10, 0);
-            // 10 格，5 列
+            // 10 格，5 列。右侧出售区跨两行。
             const slots: any[] = [];
-            const gw = L.W - 32, gap = 8;
-            const sw = (gw - 4 * gap) / 5, sh = 78;
+            const gw = L.W - 32, gap = 8, sellWidth = 78;
+            const sw = (gw - sellWidth - 5 * gap) / 5, sh = 72;
             const gridTop = 10 + 44 + 4 + 20 + 8;
             for (let i = 0; i < C.rules.bagSize; i++) {
                 const col = i % 5, rr = Math.floor(i / 5);
@@ -666,25 +661,35 @@ export class GameController extends Component {
                 // 子节点坐标相对背包面板中心（面板高 330）
                 slot.setPosition(x + sw / 2 - L.W / 2, 165 - (y + sh / 2), 0);
                 const sg = slot.addComponent(Graphics);
-                const ico = mkNode('Ico', slot, 40, 40);
-                ico.setPosition(0, 9, 0);
-                const artwork = this.makeEquipmentIcon(ico, 40);
-                const nm = mkLabel('Name', slot, '', { size: 13, bold: false });
-                nm.node.setPosition(0, -25, 0);
-                slots.push({ node: slot, g: sg, ico, artwork, nm, rect: { x, y: L.H - 330 + y, w: sw, h: sh } });
+                const iconSize = Math.min(sw, sh) - 10;
+                const ico = mkNode('Ico', slot, iconSize, iconSize);
+                const artwork = this.makeEquipmentIcon(ico);
+                slots.push({ g: sg, ico, artwork, rect: { x, y: L.H - 330 + y, w: sw, h: sh } });
             }
-            const detail = mkNode('Detail', b, L.W - 32, 44);
+            const sellHeight = 2 * sh + gap;
+            const sellX = L.W - 16 - sellWidth;
+            const sell = mkNode('EquipmentSell', b, sellWidth, sellHeight);
+            sell.setPosition(X(sellX + sellWidth / 2), 165 - gridTop - sellHeight / 2, 0);
+            P.bagSell = { g: sell.addComponent(Graphics), rect: { x: sellX, y: L.H - 330 + gridTop, w: sellWidth, h: sellHeight } };
+            mkLabel('SellText', sell, '出售', { size: 17 }).node.setPosition(0, -9, 0);
+            mkLabel('SellPrice', sell, '+' + C.economy.equipmentSellPrice + ' 金币', { size: 14, color: '#ffe09a' }).node.setPosition(0, -34, 0);
+
+            const detail = mkNode('Detail', b, gw, 66);
             const dg = detail.addComponent(Graphics);
-            dg.fillColor = rgba(0, 0, 0, 0.25); dg.roundRect(-(L.W - 32) / 2, -22, L.W - 32, 44, 10); dg.fill();
-            const dTop = gridTop + 2 * sh + gap + 8;
-            detail.setPosition(16 + (L.W - 32) / 2 - L.W / 2, 165 - (dTop + 22), 0);
-            P.bagDetail = mkLabel('DetailText', detail, '点击装备查看属性', { size: 15, bold: false, align: Label.HorizontalAlign.LEFT, w: L.W - 52, wrap: true, lh: 18 });
-            P.bagDetail.node.setPosition(0, 0, 0);
+            dg.fillColor = rgba(0, 0, 0, 0.25); dg.roundRect(-gw / 2, -33, gw, 66, 10); dg.fill();
+            const dTop = gridTop + sellHeight + 8;
+            detail.setPosition(0, 165 - dTop - 33, 0);
+            P.bagDetailName = mkLabel('DetailName', detail, '', { size: 17, align: Label.HorizontalAlign.LEFT, w: gw - 20 });
+            P.bagDetailName.node.setPosition(0, 19, 0);
+            P.bagDetail = mkLabel('DetailText', detail, '', { size: 15, bold: false, align: Label.HorizontalAlign.LEFT, w: gw - 20, wrap: true, lh: 18 });
+            P.bagDetail.overflow = Label.Overflow.SHRINK;
+            ui(P.bagDetail.node).setContentSize(gw - 20, 38);
+            P.bagDetail.node.setPosition(0, -11, 0);
             b.active = false;
             P.bag = b; P.bagSlots = slots;
             // 拖拽幽灵
             const ghost = mkNode('DragGhost', this.hud, 56, 56);
-            P.ghostArtwork = this.makeEquipmentIcon(ghost, 56);
+            P.ghostArtwork = this.makeEquipmentIcon(ghost);
             ghost.addComponent(UIOpacity).opacity = 230;
             ghost.active = false;
             P.ghost = ghost;
@@ -1227,16 +1232,12 @@ export class GameController extends Component {
     private drawAttackRange(p: Pen) {
         const s = this.state;
         if (s.selected == null || this.modalOpen()) return;
-        const units = R.allUnits(s).filter(entry => entry.cell === s.selected);
-        if (!units.length) return;
-        const radius = R.unitStats(s, units[0]).range * L.cell;
-        const fill = hex('#75d8fa', 0.15 / units.length);
-        const outline = hex('#a7eaff', units.length === 1 ? 0.7 : 0.44);
-        for (const entry of units) {
-            const center = R.unitPos(entry);
-            p.circleFill(center.x, center.y, radius, fill);
-            p.circleStroke(center.x, center.y, radius, outline, 1.6);
-        }
+        const unit = R.allUnits(s).find(entry => entry.cell === s.selected);
+        if (!unit) return;
+        const center = R.cellCenter(unit.cell);
+        const radius = R.unitStats(s, unit).range * L.cell;
+        p.circleFill(center.x, center.y, radius, hex('#75d8fa', 0.15));
+        p.circleStroke(center.x, center.y, radius, hex('#a7eaff', 0.7), 1.6);
     }
 
     private drawSilence(p: Pen, x: number, y: number, s: number) {
@@ -1930,70 +1931,16 @@ export class GameController extends Component {
     }
 
     // ---------- 装备背包 ----------
-    private makeEquipmentIcon(parent: Node, size: number): EquipmentIcon {
-        const background = parent.addComponent(Graphics);
-        const parts = [0, 1].map(i => {
-            const node = mkNode('Material' + i, parent, size, size);
-            const sprite = node.addComponent(Sprite);
-            sprite.sizeMode = Sprite.SizeMode.CUSTOM;
-            const label = mkLabel('Symbol', node, '', { size: 16, color: '#fff3d6' });
-            return { sprite, label };
-        });
-        return { background, parts, size };
+    private makeEquipmentIcon(node: Node): Sprite {
+        const sprite = node.addComponent(Sprite);
+        sprite.sizeMode = Sprite.SizeMode.CUSTOM;
+        return sprite;
     }
 
-    private paintEquipmentIcon(icon: EquipmentIcon, item: any) {
-        const { background, parts, size } = icon;
-        const high = item.tier === 'high';
-        const ids: string[] = high ? item.parts : [item.base];
-        const matches: Record<string, string> = { e_bow: '弓', e_stone: '魔石', e_energy: '魔石' };
-        const artwork = ids.map(id => {
-            const name = matches[id] ?? R.EQUIP[id]?.name;
-            const index = EQUIPMENT_MATERIALS.findIndex(material => material.name === name);
-            return this.equipmentFrames[index];
-        });
-        background.clear();
-        if (high || !artwork[0]) {
-            background.fillColor = hex(high ? '#8b2830' : '#32764b');
-            background.roundRect(-size / 2, -size / 2, size, size, 6); background.fill();
-            background.strokeColor = hex('#d4a350'); background.lineWidth = 1.5;
-            background.roundRect(-size / 2 + 1, -size / 2 + 1, size - 2, size - 2, 5); background.stroke();
-        }
-        const partSize = high ? size * 0.46 : size;
-        parts.forEach(({ sprite, label }, i) => {
-            const node = sprite.node;
-            node.active = i < ids.length;
-            if (!node.active) return;
-            sprite.spriteFrame = artwork[i] ?? null;
-            ui(node).setContentSize(partSize, partSize);
-            node.setPosition(high ? (i === 0 ? -1 : 1) * partSize / 2 : 0, 0, 0);
-            label.node.active = !artwork[i];
-            if (label.node.active) {
-                label.fontSize = Math.round(partSize * 0.55);
-                label.lineHeight = label.fontSize + 4;
-                setText(label, R.EQUIP[ids[i]]?.icon ?? '');
-            }
-        });
+    private paintEquipmentIcon(sprite: Sprite, item: any) {
+        sprite.spriteFrame = this.equipmentFrames[battleEquipmentArtwork(item)] ?? null;
     }
 
-    private fmt(v: number) { return Math.round(v * 100) / 100; }
-    private itemDesc(it: any) {
-        if (!it) return '';
-        if (it.tier === 'low') return R.EQUIP[it.base].name + '（材料装备） ' + R.EQUIP[it.base].desc;
-        const st = R.itemStats(it);
-        const parts: string[] = [];
-        if (st.baseAtkBonus) parts.push('基础攻击力加成 +' + this.fmt(st.baseAtkBonus * 100) + '%');
-        if (st.atk) parts.push('攻击力 +' + this.fmt(st.atk));
-        if (st.atkBonus) parts.push('整体攻击力 +' + this.fmt(st.atkBonus * 100) + '%');
-        if (st.baseAspdBonus) parts.push('基础攻速加成 +' + this.fmt(st.baseAspdBonus * 100) + '%');
-        if (st.aspdFlat) parts.push('攻速 +' + this.fmt(st.aspdFlat) + ' 次/秒');
-        if (st.aspd) parts.push('整体攻速 +' + this.fmt(st.aspd * 100) + '%');
-        if (st.range) parts.push('射程 +' + this.fmt(st.range));
-        if (st.boss) parts.push('对 Boss 和精英伤害 +' + this.fmt(st.boss * 100) + '%');
-        if (st.effect) parts.push('效果 +' + this.fmt(st.effect * 100) + '%');
-        if (st.bounty) parts.push('每次击杀 +' + this.fmt(st.bounty) + ' 金币');
-        return R.itemName(it) + '（成品装备） ' + parts.join('，') + ' · 【' + R.AFFIX[it.affix].name + '】' + R.AFFIX[it.affix].desc;
-    }
     private drawSlot(slot: any, it: any, sel: boolean, drop: boolean) {
         const g: Graphics = slot.g;
         const w = slot.rect.w, h = slot.rect.h;
@@ -2001,10 +1948,25 @@ export class GameController extends Component {
         g.fillColor = hex(drop ? '#2a3a22' : '#1f131b'); g.roundRect(-w / 2, -h / 2, w, h, 12); g.fill();
         g.strokeColor = hex(drop ? '#7CFC6A' : sel ? '#ffe678' : '#5a3a48'); g.lineWidth = 3; g.roundRect(-w / 2, -h / 2, w, h, 12); g.stroke();
         slot.ico.active = !!it;
-        slot.nm.node.active = !!it;
-        if (!it) return;
-        this.paintEquipmentIcon(slot.artwork, it);
-        setText(slot.nm, it.tier === 'high' ? '成品装备' : R.EQUIP[it.base].name);
+        if (it) this.paintEquipmentIcon(slot.artwork, it);
+    }
+    private drawBagSell() {
+        const { g, rect: { w, h } } = this.panels.bagSell;
+        const active = this.bdrag?.moved && this.bdrag.overSell;
+        g.clear();
+        g.fillColor = hex(active ? '#672f36' : '#241a24');
+        g.roundRect(-w / 2, -h / 2, w, h, 12); g.fill();
+        g.strokeColor = hex(active ? '#ffab9b' : '#72505f'); g.lineWidth = 2;
+        g.roundRect(-w / 2, -h / 2, w, h, 12); g.stroke();
+        g.fillColor = hex('#f3dfda');
+        g.roundRect(-10, 11, 20, 19, 3); g.fill();
+        g.roundRect(-13, 31, 26, 3, 1); g.fill();
+        g.roundRect(-4, 34, 8, 3, 1); g.fill();
+        g.strokeColor = hex(active ? '#672f36' : '#241a24'); g.lineWidth = 2;
+        for (const x of [-5, 0, 5]) {
+            g.moveTo(x, 15); g.lineTo(x, 26);
+        }
+        g.stroke();
     }
     private renderBag() {
         const s = this.state;
@@ -2014,7 +1976,11 @@ export class GameController extends Component {
             this.drawSlot(P.bagSlots[i], it, this.bagSel === i, dropSlot === i && dropSlot !== this.bdrag.slot);
         });
         setText(P.bagHeadCount, R.bagCount(s) + ' / ' + C.rules.bagSize);
-        if (this.bagSel != null && s.bag[this.bagSel]) setText(P.bagDetail, this.itemDesc(s.bag[this.bagSel]));
+        const selected = this.bagSel == null ? null : s.bag[this.bagSel];
+        const description = selected ? equipmentDesignDescription(battleEquipmentArtwork(selected)) : '点击装备查看属性';
+        setText(P.bagDetailName, R.itemName(selected));
+        setText(P.bagDetail, description);
+        this.drawBagSell();
     }
     private drawGhost(it: any) {
         if (it) this.paintEquipmentIcon(this.panels.ghostArtwork, it);
@@ -2150,7 +2116,7 @@ export class GameController extends Component {
             if (inRect(p, this.nodeRect(P.bagClose))) { this.touchUI = 'bagClose'; return; }
             const bi = this.bagSlotAt(p);
             if (bi >= 0) {
-                if (s.bag[bi]) this.bdrag = { slot: bi, x: p.x, y: p.y, moved: false, overSlot: -1 };
+                if (s.bag[bi]) this.bdrag = { slot: bi, item: s.bag[bi], x: p.x, y: p.y, moved: false, overSlot: -1, overSell: false };
                 return;
             }
             if (p.y >= L.H - 330) return; // 面板其他区域不穿透
@@ -2187,13 +2153,14 @@ export class GameController extends Component {
             const d = this.bdrag;
             if (!d.moved && Math.hypot(p.x - d.x, p.y - d.y) > 8) {
                 d.moved = true;
-                this.drawGhost(s.bag[d.slot]);
+                this.drawGhost(d.item);
                 this.panels.ghost.active = true;
             }
             if (d.moved) {
                 placeCenter(this.panels.ghost, p.x, p.y);
                 const slot = this.bagSlotAt(p);
                 d.overSlot = slot >= 0 && slot !== d.slot ? slot : -1;
+                d.overSell = this.panels.bag.active && inRect(p, this.panels.bagSell.rect);
                 const cell = cellAt0(this, p);
                 this.view.dropTarget = cell >= 0 && s.cells[cell] && s.cells[cell].kind === 'hero' ? cell : null;
                 this.renderBag();
@@ -2246,14 +2213,26 @@ export class GameController extends Component {
             const d = this.bdrag; this.bdrag = null;
             P.ghost.active = false;
             this.view.dropTarget = null;
+            if (!P.bag.active || s.status !== 'playing' || s.bag[d.slot] !== d.item) {
+                this.renderBag();
+                return;
+            }
             if (!d.moved) {
-                this.bagSel = this.bagSel === d.slot ? null : d.slot;
-                if (this.bagSel == null) setText(P.bagDetail, '点击装备查看属性');
+                this.bagSel = d.slot;
                 this.renderBag();
                 return;
             }
             const slot = this.bagSlotAt(p);
-            if (slot >= 0) {
+            if (inRect(p, P.bagSell.rect)) {
+                const selected = this.bagSel == null ? null : s.bag[this.bagSel];
+                const res = R.sellEquipment(s, d.slot);
+                if (res.ok) {
+                    const index = selected ? s.bag.indexOf(selected) : -1;
+                    this.bagSel = index < 0 ? null : index;
+                    this.toast('出售装备 +' + res.gold + ' 金币');
+                    this.updateHud();
+                }
+            } else if (slot >= 0) {
                 const j = slot;
                 if (j !== d.slot) {
                     if (s.bag[j]) {
@@ -2270,7 +2249,7 @@ export class GameController extends Component {
                 const cell = this.cellAt(p);
                 if (cell >= 0) {
                     const res = R.equipFromBag(s, d.slot, cell);
-                    if (res.ok) { this.toast('装备成功'); this.bagSel = null; setText(P.bagDetail, '点击装备查看属性'); }
+                    if (res.ok) { this.toast('装备成功'); this.bagSel = null; }
                 }
             }
             this.renderBag();
@@ -2299,7 +2278,11 @@ export class GameController extends Component {
 
     private onTouchCancel(ev: EventTouch) {
         this.view.dragFrom = null; this.view.dropTarget = null; this.view.dragPos = null; this.ptr = null;
-        if (this.bdrag) { this.bdrag = null; this.panels.ghost.active = false; }
+        if (this.bdrag) {
+            this.bdrag = null;
+            this.panels.ghost.active = false;
+            this.renderBag();
+        }
         this.touchUI = null;
         this.recipeTouchX = null;
         void ev;
@@ -2397,7 +2380,6 @@ export class GameController extends Component {
             s.selected = null; this.updateCellActions();
             this.bagSel = null;
             this.renderBag();
-            setText(P.bagDetail, '点击装备查看属性');
             P.bag.active = true; this.bagOpen = true;
             return;
         }

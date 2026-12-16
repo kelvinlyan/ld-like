@@ -2,6 +2,7 @@
 // 游戏逻辑（不依赖引擎与 DOM）。从浏览器版 js/logic.js 原样移植，仅把全局挂载 / CommonJS 导出改为 ES 模块导出。
 // 所有状态修改都通过这里的函数。
 import CONFIG_DATA from './Config';
+import { battleEquipmentArtwork, EQUIPMENT_MATERIALS, EQUIPMENT_RECIPES } from './EquipmentRecipes';
 
 const CONFIG: any = CONFIG_DATA;
 
@@ -134,7 +135,7 @@ function rollQuality(s) {
 
 function newMinionUnit(s) { return { uid: uid(s), cd: 0, silence: 0, attacks: 0 }; }
 
-// 放置一个小兵：优先并入未满 3 个的相同小兵格子（多个时选数量最多的），否则落入随机空格
+// 优先并入数量最多的同类未满格。空格按列从左到右，同列从上到下。
 function placeMinion(s, id) {
   let best = -1, bestCount = 0;
   s.cells.forEach((c, i) => {
@@ -148,7 +149,8 @@ function placeMinion(s, id) {
   }
   const empties = emptyCells(s);
   if (!empties.length) return null;
-  const cell = pick(s, empties);
+  const { cols } = CONFIG.rules;
+  const cell = empties.reduce((first, i) => i % cols < first % cols ? i : first);
   s.cells[cell] = { kind: 'minion', id, units: [newMinionUnit(s)] };
   return { cell, joined: false };
 }
@@ -191,8 +193,25 @@ function sellMinion(s, i) {
   const c = s.cells[i];
   if (!c || c.kind !== 'minion') return { ok: false, reason: '英雄不能出售' };
   const price = sellPrice(s, MINION[c.id].quality);
+  const wasFull = c.units.length === CONFIG.rules.maxStack;
   c.units.pop();
   if (c.units.length === 0) s.cells[i] = null;
+  if (wasFull) {
+    let source = -1;
+    s.cells.forEach((other, j) => {
+      if (j === i || !other || other.kind !== 'minion' || other.id !== c.id) return;
+      if (other.units.length >= CONFIG.rules.maxStack) return;
+      if (source < 0 || other.units.length < s.cells[source].units.length) source = j;
+    });
+    if (source >= 0) {
+      const donor = s.cells[source];
+      c.units.push(donor.units.pop());
+      if (donor.units.length === 0) {
+        s.cells[source] = null;
+        if (s.selected === source) s.selected = i;
+      }
+    }
+  }
   s.gold += price;
   pushEvent(s, 'sell', { cell: i, price });
   if (!s.cells[i]) s.selected = null;
@@ -276,8 +295,22 @@ function makeLowEquip(s, id) {
 }
 function itemName(item) {
   if (!item) return '';
+  const art = battleEquipmentArtwork(item);
+  if (art >= 0) {
+    if (item.tier === 'low') return EQUIPMENT_MATERIALS[art].name;
+    return EQUIPMENT_RECIPES[art - EQUIPMENT_MATERIALS.length].name;
+  }
   if (item.tier === 'low') return EQUIP[item.base].name;
   return '成品·' + item.parts.map((p) => EQUIP[p].name).join('+');
+}
+function sellEquipment(s, slot) {
+  if (s.status !== 'playing' || !s.bag[slot]) return { ok: false };
+  const gold = CONFIG.economy.equipmentSellPrice;
+  const remaining = s.bag.filter((item, index) => item && index !== slot);
+  s.bag.fill(null);
+  remaining.forEach((item, index) => { s.bag[index] = item; });
+  s.gold += gold;
+  return { ok: true, gold };
 }
 function itemStats(item) {
   const out = { baseAtkBonus: 0, atk: 0, atkBonus: 0, baseAspdBonus: 0, aspdFlat: 0, aspd: 0, range: 0, boss: 0, effect: 0, bounty: 0 };
@@ -746,7 +779,7 @@ function attack(s, entry, st, target) {
       if (o) dealDamage(s, o, st.atk * a.pct, entry, st);
     }
     if (a.id === 'combo' && entry.unit.attacks % a.n === 0) {
-      const t2 = nearestTarget(s, from, st.range) || (target.alive ? target : null);
+      const t2 = nearestTarget(s, cellCenter(entry.cell), st.range) || (target.alive ? target : null);
       if (t2) dealDamage(s, t2, st.atk, entry, st);
     }
   }
@@ -967,7 +1000,7 @@ function update(s, dt) {
     if (e.hero) tryHeroUltimate(s, e, st, units);
     if (s.status !== 'playing') break;
     if (u.cd <= 0) {
-      const t = nearestTarget(s, unitPos(e), st.range);
+      const t = nearestTarget(s, cellCenter(e.cell), st.range);
       if (t) {
         const manaBefore = u.mana ?? 0;
         attack(s, e, st, t);
@@ -1046,10 +1079,10 @@ function metaBonusFromPoints(points) {
 
 const api: any = {
 CONFIG, MINION, HERO, EQUIP, AFFIX, BUFF, CELLS, LAYOUT, PATH,
-mulberry32, createGame, rnd, pick, uid, isBossWave, pushEvent, population, popCap, cellsAllOccupied, summonCost, sellPrice, emptyCells, countMinions, livingNormalCount, canSummon, rollQuality, newMinionUnit, placeMinion, summon, canMergeCell, mergeCell, sellMinion, moveCell, recipeStatus, craftHero, bagCount, addEquipment, makeLowEquip, itemName, itemStats, addStats, mergeBag, findHeroByUid, equipFromBag, unequip, eliteAvailable, callElite, normalHp, waveCount, spawnMonster, startWave, spawnFromQueue, cellRect, cellCenter, pathPos, allUnits, unitStats, dealDamage, killMonster, onBossKilled, rollBuffChoices, applyBuff, xpToNext, isEnded, gainXp, maybeOpenLevelChoice, chooseLevelBuff, chooseBuff, checkVictory, defeat, applySlow, attack, applySlowToMaybe, projectileColor, unitPos, nearestTarget, silenceRandom, update, metaBonusFromPoints,
+mulberry32, createGame, rnd, pick, uid, isBossWave, pushEvent, population, popCap, cellsAllOccupied, summonCost, sellPrice, emptyCells, countMinions, livingNormalCount, canSummon, rollQuality, newMinionUnit, placeMinion, summon, canMergeCell, mergeCell, sellMinion, moveCell, recipeStatus, craftHero, bagCount, addEquipment, makeLowEquip, itemName, sellEquipment, itemStats, addStats, mergeBag, findHeroByUid, equipFromBag, unequip, eliteAvailable, callElite, normalHp, waveCount, spawnMonster, startWave, spawnFromQueue, cellRect, cellCenter, pathPos, allUnits, unitStats, dealDamage, killMonster, onBossKilled, rollBuffChoices, applyBuff, xpToNext, isEnded, gainXp, maybeOpenLevelChoice, chooseLevelBuff, chooseBuff, checkVictory, defeat, applySlow, attack, applySlowToMaybe, projectileColor, unitPos, nearestTarget, silenceRandom, update, metaBonusFromPoints,
 };
 export default api;
 export {
 CONFIG, MINION, HERO, EQUIP, AFFIX, BUFF, CELLS, LAYOUT, PATH,
-mulberry32, createGame, rnd, pick, uid, isBossWave, pushEvent, population, popCap, cellsAllOccupied, summonCost, sellPrice, emptyCells, countMinions, livingNormalCount, canSummon, rollQuality, newMinionUnit, placeMinion, summon, canMergeCell, mergeCell, sellMinion, moveCell, recipeStatus, craftHero, bagCount, addEquipment, makeLowEquip, itemName, itemStats, addStats, mergeBag, findHeroByUid, equipFromBag, unequip, eliteAvailable, callElite, normalHp, waveCount, spawnMonster, startWave, spawnFromQueue, cellRect, cellCenter, pathPos, allUnits, unitStats, dealDamage, killMonster, onBossKilled, rollBuffChoices, applyBuff, xpToNext, isEnded, gainXp, maybeOpenLevelChoice, chooseLevelBuff, chooseBuff, checkVictory, defeat, applySlow, attack, applySlowToMaybe, projectileColor, unitPos, nearestTarget, silenceRandom, update, metaBonusFromPoints,
+mulberry32, createGame, rnd, pick, uid, isBossWave, pushEvent, population, popCap, cellsAllOccupied, summonCost, sellPrice, emptyCells, countMinions, livingNormalCount, canSummon, rollQuality, newMinionUnit, placeMinion, summon, canMergeCell, mergeCell, sellMinion, moveCell, recipeStatus, craftHero, bagCount, addEquipment, makeLowEquip, itemName, sellEquipment, itemStats, addStats, mergeBag, findHeroByUid, equipFromBag, unequip, eliteAvailable, callElite, normalHp, waveCount, spawnMonster, startWave, spawnFromQueue, cellRect, cellCenter, pathPos, allUnits, unitStats, dealDamage, killMonster, onBossKilled, rollBuffChoices, applyBuff, xpToNext, isEnded, gainXp, maybeOpenLevelChoice, chooseLevelBuff, chooseBuff, checkVictory, defeat, applySlow, attack, applySlowToMaybe, projectileColor, unitPos, nearestTarget, silenceRandom, update, metaBonusFromPoints,
 };
