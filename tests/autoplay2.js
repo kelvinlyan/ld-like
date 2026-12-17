@@ -5,7 +5,9 @@ function bot(seed, mode) {
   const s = R.createGame({ seed });
   let t = 0;
   while (s.status !== 'victory' && s.status !== 'defeat' && t < 60 * 30) {
-    if (s.status === 'levelbuff') { R.chooseLevelBuff(s, s.buffChoices[Math.floor(Math.random()*3)].id); continue; }
+    if (s.status === 'herobuff') { R.chooseHeroCard(s, s.buffChoices[0].id); continue; }
+    if (s.status === 'playing' && s.pendingKillRewards > 0) R.openKillReward(s);
+    if (s.status === 'killbuff') { R.chooseKillReward(s, s.buffChoices[Math.floor(Math.random()*3)].id); continue; }
     if (s.status === 'buff') { R.chooseBuff(s, s.buffChoices[Math.floor(Math.random()*3)].id); continue; }
     if (mode === 'merge' || mode === 'full') for (let i = 0; i < 18; i++) if (R.canMergeCell(s, i)) R.mergeCell(s, i);
     if (mode === 'full') for (const h of C.heroes.slice().reverse()) if (R.recipeStatus(s, h.id).ok) R.craftHero(s, h.id);

@@ -28,7 +28,7 @@ function X(x: number): number { return x - L.W / 2; }
 function Y(y: number): number { return L.H / 2 - y; }
 
 const QUALITY_COLOR: Record<string, string> = { white: '#f2efe6', green: '#8bd68a', blue: '#4fb3ff', purple: '#b46cff', orange: '#ffad58' };
-const UNIT_IDS: string[] = [...C.minions, ...C.heroes].map(def => def.id);
+const UNIT_IDS: string[] = C.minions.map(def => def.id);
 const TOP_QUALITY = C.qualities[C.qualities.length - 1];
 const MINION_SCALE = 0.9;
 
@@ -71,6 +71,7 @@ interface MenuAction { id: string; rect: Rect; }
 interface GuidePortrait { sprite: Sprite; id: string; size: number; }
 type RecipeTab = 'heroes' | 'equipment';
 const RECIPE_PAGE_SIZE = 6;
+const RECIPE_PANEL_RECT = { x: 7, y: 512, w: 526, h: 465 };
 const RECIPE_RAIL: Rect = { x: 10, y: 778, w: 520, h: 96 };
 const GUIDE_DETAIL_RECT: Rect = { x: 45, y: 264, w: 128, h: 36 };
 function inRect(p: { x: number; y: number }, r: Rect, pad = 0): boolean {
@@ -152,6 +153,31 @@ class Pen {
 // 一个可复用的图片精灵（锚点在底部中心）
 interface UnitSprite { node: Node; sprite: Sprite; id: string; }
 interface Pool<T> { items: T[]; used: number; }
+interface BattleAbility {
+    name: string;
+    text: string;
+    level: number;
+    ultimate?: boolean;
+    manaCost?: number;
+    status?: string;
+}
+
+const UNIT_DETAIL_RECT: Rect = { x: 24, y: 198, w: 492, h: 86 };
+const ABILITY_DETAIL_RECT: Rect = { ...UNIT_DETAIL_RECT, h: 112 };
+const ABILITY_CLOSE_RECT: Rect = { x: 475, y: ABILITY_DETAIL_RECT.y + 9, w: 31, h: 30 };
+
+const LEVEL_CARD_DETAILS: Record<string, { glyph: string; color: string; text: string }> = {
+    atk: { glyph: '刃', color: '#eea485', text: '全体小兵和英雄的整体攻击力提高 15%。再次获得时，百分比加成相加。' },
+    aspd: { glyph: '速', color: '#8bdce6', text: '全体小兵和英雄的整体攻速提高 12%。再次获得时，百分比加成相加。' },
+    cost: { glyph: '召', color: '#d6baff', text: '每次召唤小兵少花 5 金币，再次获得可叠加，召唤费用最低为 15 金币。' },
+    killgold: { glyph: '金', color: '#f4cf72', text: '击杀计入普通波的怪物时额外获得 1 金币。Boss 和野怪奖励按各自规则结算。' },
+    wavegold: { glyph: '盈', color: '#f4cf72', text: '从下一波开始，每波开始时额外获得 15 金币。再次获得时可叠加。' },
+    range: { glyph: '瞄', color: '#8bdce6', text: '全体小兵和英雄的攻击半径增加 0.5 格。再次获得时可叠加。' },
+    boss: { glyph: '猎', color: '#eea485', text: '全体小兵和英雄对 Boss 造成的伤害提高 20%。该加成可叠加。' },
+    sell: { glyph: '售', color: '#f4cf72', text: '出售小兵时，按其原价额外结算 50% 金币，最终收益取整。装备售价独立结算。' },
+    pop: { glyph: '阵', color: '#bee394', text: '本局场上可容纳的小兵与英雄总数提高 2。棋盘仍为 18 格。' },
+    randequip: { glyph: '宝', color: '#bee394', text: '从 6 件材料装备中等概率抽取 1 件并加入背包。若背包已满，开出的装备会丢弃。' },
+};
 
 @ccclass('GameController')
 export class GameController extends Component {
@@ -188,18 +214,28 @@ export class GameController extends Component {
     // HUD 引用
     private hudRefs: any = {};
     private panels: any = {};
+    private unitDetails!: ReturnType<GameController['buildUnitDetails']>;
+    private inspectedUid: number | null = null;
+    private inspectedAbility: number | null = null;
+    private levelRewardView = '';
+    private rewardFlightAge = 1;
+    private rewardButtonAge = 0;
+    private levelRewardPress: { id: number; action: string } | null = null;
+    private levelPeekTouch: number | null = null;
+    private levelPeekInspect: { id: number; cell: number } | null = null;
     private toastTimer = 0;
-    private levelPop = 0;
+    private killRewardPop = 0;
 
     // 指针状态
     private ptr: any = null;
     private bdrag: any = null;
     private bagSel: number | null = null;
     private recipePanel!: Node;
+    private quickHeroButtons: { node: Node; portrait: Sprite; label: Label; heroId: string }[] = [];
     private recipeContent!: Node;
     private recipeActions: MenuAction[] = [];
     private recipeTab: RecipeTab = 'heroes';
-    private recipeSelection: Record<RecipeTab, number> = { heroes: 0, equipment: 0 };
+    private recipeSelection: Record<RecipeTab, number | null> = { heroes: null, equipment: null };
     private recipeSig = '';
     private recipeTouchX: number | null = null;
     private bagSig = '';
@@ -226,7 +262,12 @@ export class GameController extends Component {
 
     onLoad() {
         this.meta = this.loadMeta();
-        this.state = R.createGame({ metaPopBonus: R.metaBonusFromPoints(this.meta.points) });
+        this.state = R.createGame({
+            metaPopBonus: R.metaBonusFromPoints(this.meta.points),
+            heroLevel: R.heroLevelFromPoints(this.meta.points),
+            minionLevel: R.heroLevelFromPoints(this.meta.points),
+            minionLevels: this.meta.minionLevels,
+        });
         this.buildScene();
         this.loadArt();
         this.node.on(Node.EventType.TOUCH_START, this.onTouchStart, this);
@@ -249,12 +290,14 @@ export class GameController extends Component {
                 if (err || !sf) { this.artFailed.push(id); console.error('[肉鸽塔防] 角色图片加载失败：' + id, err); }
                 else {
                     this.frames[id] = sf;
-                    for (const portrait of this.guidePortraits) if (portrait.id === id) this.setGuidePortrait(portrait);
+                    for (const hero of C.heroes) if (hero.art === id) this.frames[hero.id] = sf;
+                    for (const portrait of this.guidePortraits) if (this.frames[portrait.id]) this.setGuidePortrait(portrait);
                 }
                 left--;
                 if (left === 0) {
                     if (this.artFailed.length) console.error('[肉鸽塔防] 以下角色图片未能加载：' + this.artFailed.join(', '));
                     if (this.recipePanel.active) this.renderRecipes();
+                    if (this.levelRewardView) this.renderLevelChoices();
                 }
             });
         });
@@ -322,6 +365,7 @@ export class GameController extends Component {
 
         this.buildHud();
         this.buildCellActions();
+        this.unitDetails = this.buildUnitDetails();
         this.buildPanels();
         this.buildHome();
         this.buildMinionGuide();
@@ -336,6 +380,175 @@ export class GameController extends Component {
         g.roundRect(-w / 2, -h / 2, w, h, r); g.fill();
         if (border && bw > 0) { g.strokeColor = border; g.lineWidth = bw; g.roundRect(-w / 2, -h / 2, w, h, r); g.stroke(); }
         return { node: n, g };
+    }
+
+    private buildUnitDetails() {
+        const panel = (name: string, r: Rect) => {
+            const { node } = this.panelBg(name, this.hud, r.w, r.h, hex('#202835'), hex('#a68d70'), 2, 11, hex('#10161f', 0.7));
+            placeTL(node, r.x, r.y);
+            node.active = false;
+            return node;
+        };
+        const left = (parent: Node, name: string, x: number, y: number, w: number, size: number, color: string) => {
+            const lb = mkLabel(name, parent, '', { w, size, color, align: Label.HorizontalAlign.LEFT });
+            lb.overflow = Label.Overflow.CLAMP;
+            lb.node.setPosition(x + w / 2, y, 0);
+            return lb;
+        };
+        const summary = panel('SelectedUnit', UNIT_DETAIL_RECT);
+        const portraitFrame = this.panelBg('PortraitFrame', summary, 64, 64, hex('#364557'), hex('#775e4c'), 1, 8).node;
+        portraitFrame.setPosition(-203, 0, 0);
+        const portrait = mkNode('Portrait', portraitFrame, 58, 58).addComponent(Sprite);
+        portrait.sizeMode = Sprite.SizeMode.CUSTOM;
+        portrait.trim = false;
+        const title = left(summary, 'Name', -160, 23, 232, 19, '#ffe1aa');
+        const attack = left(summary, 'Attack', -160, -1, 232, 14, '#ebeff8');
+        const speed = left(summary, 'Speed', -160, -22, 232, 14, '#ebeff8');
+        const icons = Array.from({ length: 4 }, (_, i) => {
+            const { x, y, w } = UNIT_DETAIL_RECT;
+            const rect = { x: x + w - 187 + i * 44, y: y + 21, w: 39, h: 44 };
+            const icon = this.createAbilityIcon(summary, 39);
+            icon.node.setPosition(rect.x - x - w / 2 + rect.w / 2, 0, 0);
+            return { ...icon, rect };
+        });
+        const tooltip = panel('SelectedAbility', ABILITY_DETAIL_RECT);
+        const tooltipIcon = this.createAbilityIcon(tooltip, 43);
+        tooltipIcon.node.setPosition(-207, 20, 0);
+        const abilityName = left(tooltip, 'AbilityName', -174, 34, 352, 18, '#ffe1aa');
+        const description = left(tooltip, 'AbilityDescription', -174, -5, 398, 14, '#e2e8f0');
+        ui(description.node).setContentSize(398, 49);
+        description.enableWrapText = true;
+        description.lineHeight = 16;
+        description.overflow = Label.Overflow.SHRINK;
+        const status = left(tooltip, 'AbilityStatus', -174, -42, 398, 13, '#ffce88');
+        const close = this.panelBg('Close', tooltip, 28, 27, hex('#453c44'), hex('#997b64'), 1, 5).node;
+        close.setPosition(220, 32, 0);
+        mkLabel('CloseText', close, '×', { size: 20 });
+        return { summary, portrait, title, attack, speed, icons, tooltip, tooltipIcon, abilityName, description, status };
+    }
+
+    private createAbilityIcon(parent: Node, size: number) {
+        const node = mkNode('AbilityIcon', parent, size, size);
+        const graphics = node.addComponent(Graphics);
+        const glyph = mkLabel('Glyph', node, '', { size: 21 });
+        return { node, graphics, glyph, size, key: '' };
+    }
+
+    private paintAbilityIcon(icon: ReturnType<GameController['createAbilityIcon']>, ability: BattleAbility, locked: boolean, selected: boolean) {
+        const key = [ability.name, ability.ultimate, locked, selected].join('|');
+        if (icon.key === key) return;
+        icon.key = key;
+        const { graphics: g, size, glyph } = icon;
+        const half = size / 2;
+        g.clear();
+        g.fillColor = hex(locked ? '#434854' : ability.ultimate ? '#644144' : '#2c5a68');
+        g.roundRect(-half, -half, size, size, 7); g.fill();
+        g.strokeColor = hex(selected ? '#ffdc9a' : locked ? '#777d8a' : ability.ultimate ? '#dfa46d' : '#70a4b0');
+        g.lineWidth = selected ? 2.5 : 1.4;
+        g.roundRect(-half, -half, size, size, 7); g.stroke();
+        g.fillColor = hex('#fff0c7', 0.13);
+        g.moveTo(0, half - 4); g.lineTo(half - 4, 0); g.lineTo(0, 4 - half); g.lineTo(4 - half, 0); g.close(); g.fill();
+        setText(glyph, ability.name.charAt(0));
+        glyph.color = hex(locked ? '#c1c7d0' : '#fff0cc');
+        if (!locked) return;
+        // 挂锁角标。
+        const x = half - 1, y = half - 3;
+        g.fillColor = hex('#1c2432');
+        g.circle(x, y, 9); g.fill();
+        g.strokeColor = hex('#ffda9b'); g.lineWidth = 1.5;
+        g.roundRect(x - 2.8, y - 0.8, 5.6, 6, 2.5); g.stroke();
+        g.fillColor = hex('#ffda9b');
+        g.roundRect(x - 4.3, y - 5, 8.6, 6.5, 1.2); g.fill();
+    }
+
+    private updateUnitDetails() {
+        const details = this.unitDetails;
+        const s = this.state;
+        const cell: number | null = s.selected;
+        const selected = cell == null ? null : s.cells[cell];
+        const visible = this.started && selected && !this.modalOpen() && !this.panels.bag.active
+            && this.view.dragFrom == null && !this.paused;
+        const showDetails = Boolean(visible);
+        details.summary.active = showDetails;
+        if (this.hudRefs.bossDetailLayout !== showDetails) {
+            this.hudRefs.bossDetailLayout = showDetails;
+            const boss = this.hudRefs.bossBox;
+            boss.setScale(showDetails ? 0.5 : 1, showDetails ? 0.5 : 1, 1);
+            if (showDetails) placeCenter(boss, 448, 170);
+            else placeTL(boss, 120, 200);
+        }
+        if (!visible) {
+            details.tooltip.active = false;
+            this.inspectedUid = null;
+            this.inspectedAbility = null;
+            return;
+        }
+        const hero = selected.kind === 'hero';
+        const def = hero ? R.HERO[selected.heroId] : R.MINION[selected.id];
+        const unit = hero ? selected : selected.units[0];
+        if (this.inspectedUid !== unit.uid) {
+            this.inspectedUid = unit.uid;
+            this.inspectedAbility = null;
+        }
+        const level = unit.level ?? 1;
+        const stats = R.unitStats(s, { cell, unit, def, hero });
+        const number = (v: number) => String(+v.toFixed(2));
+        const bonus = (v: number) => {
+            const delta = +v.toFixed(2);
+            return ' (' + (delta >= 0 ? '+' : '−') + number(Math.abs(delta)) + ')';
+        };
+        setText(details.title, def.name + (hero ? ' · ' + (unit.stars ?? 1) + ' 星' : ' ×' + selected.units.length) + ' · Lv.' + level);
+        setText(details.attack, '基础攻击力  ' + number(stats.baseAtk) + bonus(stats.atk - stats.baseAtk));
+        setText(details.speed, '基础攻速  ' + number(stats.baseAspd) + bonus(stats.aspd - stats.baseAspd) + ' 次/秒');
+        const frame = this.frames[def.id] ?? null;
+        if (details.portrait.spriteFrame !== frame) {
+            details.portrait.spriteFrame = frame;
+            if (frame) {
+                const { width, height } = frame.originalSize;
+                const scale = 58 / Math.max(width, height);
+                ui(details.portrait.node).setContentSize(width * scale, height * scale);
+            }
+        }
+
+        const abilities: BattleAbility[] = hero
+            ? [def.skills[0], def.skills[1], def.skills[2], { ...def.ultimate, ultimate: true, manaCost: R.heroManaCost(unit) }]
+            : (MINION_GUIDE.find(entry => entry.id === def.id)?.abilities ?? []).map(ability => ({
+                ...ability,
+                text: (level >= 12 ? ability.at12 : undefined) ?? (level >= 6 ? ability.at6 : undefined) ?? ability.text,
+                status: '',
+            }));
+        if (def.kind === 'bloodblade') abilities[0] = { ...abilities[0], status: '当前层数  ' + (unit.bloodStacks ?? 0) + ' / 100' };
+        if (def.kind === 'void') abilities[0] = { ...abilities[0], status: '当前层数  ' + (unit.voidStacks ?? 0) + ' / 5' };
+        if (def.kind === 'hawkeye') abilities[0] = { ...abilities[0], status: '当前层数  ' + Math.min(10, Math.max(0, (unit.lockHits ?? 0) - 1)) + ' / 10' };
+        for (const [i, icon] of details.icons.entries()) {
+            const ability = abilities[i];
+            icon.node.active = Boolean(ability);
+            if (ability) this.paintAbilityIcon(icon, ability, level < ability.level, i === this.inspectedAbility);
+        }
+        const ability = this.inspectedAbility == null ? undefined : abilities[this.inspectedAbility];
+        details.tooltip.active = Boolean(ability);
+        if (ability) {
+            const locked = level < ability.level;
+            this.paintAbilityIcon(details.tooltipIcon, ability, locked, false);
+            setText(details.abilityName, ability.name + (ability.ultimate ? ' · 大招' : ''));
+            setText(details.description, ability.text);
+            setText(details.status, [
+                locked ? 'Lv.' + ability.level + ' 解锁' : '',
+                ability.manaCost ? ability.manaCost + ' 魔力' : '',
+                ability.status ?? '',
+            ].filter(Boolean).join('  ·  '));
+        }
+    }
+
+    private unitDetailHit(point: { x: number; y: number }): string | null {
+        const details = this.unitDetails;
+        if (!details.summary.active) return null;
+        if (details.tooltip.active && inRect(point, ABILITY_DETAIL_RECT)) {
+            return inRect(point, ABILITY_CLOSE_RECT) ? 'unitAbility:close' : 'unitAbility:panel';
+        }
+        if (!inRect(point, UNIT_DETAIL_RECT)) return null;
+        const index = details.icons.findIndex(icon => icon.node.active && inRect(point, icon.rect));
+        return index < 0 ? 'unitAbility:panel' : 'unitAbility:' + index;
     }
 
     private buildHud() {
@@ -394,50 +607,29 @@ export class GameController extends Component {
         refs.bossName = mkLabel('BossName', boss, '', { size: 20 });
         refs.bossName.node.setPosition(0, 24, 0);
         bog.fillColor = hex('#2a1620'); bog.roundRect(-138, -2, 276, 12, 6); bog.fill();
-        const bossFill = mkNode('BossHpFill', boss);
+        const bossFill = mkNode('BossCountdownFill', boss);
         refs.bossFill = bossFill.addComponent(Graphics);
         refs.bossCd = mkLabel('BossCd', boss, '', { size: 18, color: '#ffe066' });
         refs.bossCd.node.setPosition(0, -22, 0);
         boss.active = false;
         refs.bossBox = boss;
 
-        // 等级与经验（右上角）
-        const lv = mkNode('LevelBox', H, 112, 72);
-        placeTL(lv, 416, 24);
-        const lg = lv.addComponent(Graphics);
+        // 击杀奖励进度（右上角）
+        const progress = mkNode('KillRewardProgress', H, 112, 72);
+        placeTL(progress, 416, 24);
+        const lg = progress.addComponent(Graphics);
         lg.fillColor = hex('#16223d'); lg.roundRect(-56, -36 - 4, 112, 72, 14); lg.fill();
         lg.fillColor = hex('#32497a'); lg.roundRect(-56, -36, 112, 72, 14); lg.fill();
         lg.fillColor = hex('#4f6fa8'); lg.roundRect(-52, 2, 104, 32, 10); lg.fill();
         lg.strokeColor = hex('#1f2f52'); lg.lineWidth = 4; lg.roundRect(-56, -36, 112, 72, 14); lg.stroke();
-        mkLabel('LvLabel', lv, 'Lv', { size: 16 }).node.setPosition(-16, 18, 0);
-        refs.levelText = mkLabel('LevelText', lv, '1', { size: 24, color: '#ffe27a', outline: '#16223d', outlineW: 2 });
-        refs.levelText.node.setPosition(8, 18, 0);
+        mkLabel('Title', progress, '击杀进度', { size: 17, color: '#fff1ca' }).node.setPosition(0, 18, 0);
         lg.fillColor = hex('#1c2740'); lg.roundRect(-48, -12, 96, 16, 8); lg.fill();
         lg.strokeColor = hex('#14203a'); lg.lineWidth = 2; lg.roundRect(-48, -12, 96, 16, 8); lg.stroke();
-        const xpFill = mkNode('XpFill', lv);
-        refs.xpFill = xpFill.addComponent(Graphics);
-        refs.xpText = mkLabel('XpText', lv, '0 / 6', { size: 11, outline: '#000000', outlineW: 1 });
-        refs.xpText.node.setPosition(0, -4, 0);
-        mkLabel('LvProv', lv, '经验暂定', { size: 10, color: '#cfe0ff', alpha: 0.85, bold: false }).node.setPosition(0, -24, 0);
-        refs.levelBox = lv;
-
-        // 野怪按钮
-        const elite = mkNode('EliteButton', H, 62, 84);
-        const eliteY = 230;
-        placeTL(elite, 8, eliteY);
-        const eg = elite.addComponent(Graphics);
-        eg.fillColor = hex('#22140a'); eg.roundRect(-31, -42 - 4, 62, 84, 14); eg.fill();
-        eg.fillColor = hex('#4f3322'); eg.roundRect(-31, -42, 62, 84, 14); eg.fill();
-        eg.fillColor = hex('#7a5236'); eg.roundRect(-27, 0, 54, 38, 10); eg.fill();
-        eg.strokeColor = hex('#33200f'); eg.lineWidth = 4; eg.roundRect(-31, -42, 62, 84, 14); eg.stroke();
-        refs.eliteIcon = mkLabel('EliteIcon', elite, '✦', { size: 26, color: '#ffe9a8' });
-        refs.eliteIcon.node.setPosition(0, 14, 0);
-        refs.eliteLabel = mkLabel('EliteLabel', elite, '野怪', { size: 20 });
-        refs.eliteLabel.node.setPosition(0, -14, 0);
-        refs.eliteCd = mkLabel('EliteCd', H, '', { size: 16, color: '#ffe066', outline: '#000000', outlineW: 2 });
-        placeCenter(refs.eliteCd.node, 8 + 31, eliteY + 84 + 12);
-        refs.eliteOpacity = elite.addComponent(UIOpacity);
-        refs.elite = { x: 8, y: eliteY, w: 62, h: 84 };
+        const fill = mkNode('Fill', progress);
+        refs.killRewardFill = fill.addComponent(Graphics);
+        refs.killRewardText = mkLabel('Count', progress, '', { size: 13, outline: '#000000', outlineW: 2 });
+        refs.killRewardText.node.setPosition(0, -4, 0);
+        refs.killRewardBox = progress;
 
         // 金币与人口
         const res = mkNode('ResourceBar', H, 300, 46);
@@ -455,6 +647,19 @@ export class GameController extends Component {
         // 已获得 buff 列表
         refs.buffList = mkLabel('BuffList', H, '', { size: 12, color: '#ffe9a8', bold: false, w: 520, wrap: true });
         placeCenter(refs.buffList.node, 270, 690 + 10);
+
+        const quickHeroes = mkNode('QuickHeroActions', H);
+        this.quickHeroButtons = C.heroes.map((_, i) => {
+            const { node } = this.panelBg('QuickHero' + i, quickHeroes, 41, 48, hex('#293546'), hex('#e0b96f'), 2, 8);
+            const portraitNode = mkNode('Portrait', node);
+            portraitNode.setPosition(0, 7, 0);
+            const portrait = portraitNode.addComponent(Sprite);
+            portrait.sizeMode = Sprite.SizeMode.CUSTOM;
+            const label = mkLabel('Action', node, '', { size: 11, color: '#fff1cf' });
+            label.node.setPosition(0, -16, 0);
+            node.active = false;
+            return { node, portrait, label, heroId: '' };
+        });
 
         // 底部按钮：配方 / 召唤 / 装备
         const sideW = 104, sumW = 210, gap = 22;
@@ -552,11 +757,30 @@ export class GameController extends Component {
         const refs = this.hudRefs;
         refs.caBox = box;
         refs.caG = g;
-        refs.selInfo = mkLabel('SelInfo', box, '', { size: 15 });
-        refs.btnMerge = this.smallButton(box, 'BtnMerge', '合成', 70, 36, '#ffe27a', '#f2b21f', '#4a2c00', 18);
-        refs.btnSell = this.smallButton(box, 'BtnSell', '售出', 80, 36, '#ff9a8a', '#e04a3a', '#ffffff', 18);
+        refs.btnMerge = this.makeCellActionIcon(box, 'merge');
+        refs.btnSell = this.makeCellActionIcon(box, 'sell');
         refs.heroEquips = mkNode('HeroEquips', box, 200, 22);
         box.active = false;
+    }
+
+    private makeCellActionIcon(parent: Node, action: 'merge' | 'sell') {
+        const sell = action === 'sell';
+        const { node, g } = this.panelBg(sell ? 'SellMinion' : 'MergeMinions', parent, 34, 34,
+            hex(sell ? '#8a3e48' : '#6d5327'), hex(sell ? '#df9eac' : '#e7bd71'), 2, 8, hex('#171b26', 0.7));
+        g.fillColor = hex('#fff0d9');
+        if (sell) {
+            g.roundRect(-6, -8, 12, 12, 2); g.fill();
+            g.roundRect(-8, 5, 16, 2, 1); g.fill();
+            g.roundRect(-3, 7, 6, 2, 1); g.fill();
+            g.strokeColor = hex('#8a3e48'); g.lineWidth = 1.4;
+            for (const x of [-2.2, 2.2]) { g.moveTo(x, -5); g.lineTo(x, 1.5); }
+            g.stroke();
+        } else {
+            for (const x of [-7, 0, 7]) { g.roundRect(x - 2, -8, 4, 4, 1); g.fill(); }
+            g.moveTo(0, 10); g.lineTo(8, 2); g.lineTo(3, 2);
+            g.lineTo(3, -2); g.lineTo(-3, -2); g.lineTo(-3, 2); g.lineTo(-8, 2); g.close(); g.fill();
+        }
+        return node;
     }
 
     private smallButton(parent: Node, name: string, text: string, w: number, h: number, top: string, bottom: string, textColor: string, size: number): Node {
@@ -647,7 +871,7 @@ export class GameController extends Component {
             const close = this.closeButton(b);
             close.setPosition(L.W / 2 - 16 - 22, 165 - 10 - 22, 0);
             P.bagClose = close;
-            const tip = mkLabel('Tip', b, '将两件材料装备拖到一起可合成成品装备。拖到英雄身上即可装备。', { size: 14, color: '#ffe9c8', bold: false, w: 508, wrap: true });
+            const tip = mkLabel('Tip', b, '两件材料可在背包内合成，也可拖到已装备材料的英雄身上合成。', { size: 14, color: '#ffe9c8', bold: false, w: 508, wrap: true });
             tip.node.setPosition(0, 165 - 10 - 44 - 4 - 10, 0);
             // 10 格，5 列。右侧出售区跨两行。
             const slots: any[] = [];
@@ -672,7 +896,9 @@ export class GameController extends Component {
             sell.setPosition(X(sellX + sellWidth / 2), 165 - gridTop - sellHeight / 2, 0);
             P.bagSell = { g: sell.addComponent(Graphics), rect: { x: sellX, y: L.H - 330 + gridTop, w: sellWidth, h: sellHeight } };
             mkLabel('SellText', sell, '出售', { size: 17 }).node.setPosition(0, -9, 0);
-            mkLabel('SellPrice', sell, '+' + C.economy.equipmentSellPrice + ' 金币', { size: 14, color: '#ffe09a' }).node.setPosition(0, -34, 0);
+            P.bagSellPrice = mkLabel('SellPrice', sell, '', { size: 14, color: '#ffe09a' });
+            P.bagSellPrice.node.setPosition(0, -34, 0);
+            P.bagSellPrice.node.active = false;
 
             const detail = mkNode('Detail', b, gw, 66);
             const dg = detail.addComponent(Graphics);
@@ -695,30 +921,7 @@ export class GameController extends Component {
             P.ghost = ghost;
         }
 
-        // 三选一 buff（Boss 奖励 / 升级奖励）
-        {
-            const m = this.mask('BuffPanel');
-            const cardH = 92, gap = 12;
-            const h = 14 + 40 + 8 + 22 + 10 + 3 * cardH + 2 * gap + 14;
-            const panel = this.panelBox(m, 480, h);
-            P.buffTitle = mkLabel('Title', panel, 'Boss 奖励 · 选择一个增益', { size: 28 });
-            P.buffTitle.node.setPosition(0, h / 2 - 14 - 20, 0);
-            P.buffSub = mkLabel('Sub', panel, '', { size: 15, color: '#ffe9c8', bold: false });
-            P.buffSub.node.setPosition(0, h / 2 - 14 - 40 - 8 - 11, 0);
-            const cards: any[] = [];
-            const top0 = 14 + 40 + 8 + 22 + 10;
-            for (let k = 0; k < 3; k++) {
-                const card = mkNode('BuffCard' + k, panel, 442, cardH);
-                card.setPosition(0, h / 2 - top0 - cardH / 2 - k * (cardH + gap), 0);
-                const cg = card.addComponent(Graphics);
-                const nm = mkLabel('Name', card, '', { size: 24, align: Label.HorizontalAlign.LEFT, w: 414 });
-                nm.node.setPosition(0, 16, 0);
-                const ds = mkLabel('Desc', card, '', { size: 16, color: '#ffe9c8', bold: false, align: Label.HorizontalAlign.LEFT, w: 414, wrap: true });
-                ds.node.setPosition(0, -16, 0);
-                cards.push({ node: card, g: cg, nm, ds, id: '' });
-            }
-            P.buff = m; P.buffCards = cards; P.buffSig = '';
-        }
+        this.buildLevelReward();
 
         // 暂停
         {
@@ -812,7 +1015,7 @@ export class GameController extends Component {
     }
 
     private homePointsText(): string {
-        return '养成点 ' + (this.meta.points || 0);
+        return '养成点 ' + (this.meta.points || 0) + ' · 英雄 Lv.' + R.heroLevelFromPoints(this.meta.points);
     }
 
     // ---------- 局外小兵图鉴 ----------
@@ -891,18 +1094,18 @@ export class GameController extends Component {
         for (const [i, def] of defs.entries()) {
             const accent = QUALITY_COLOR[def.quality];
             const row = Math.floor(i / 3), col = i % 3;
-            const rect = { x: 22 + col * 170, y: isHero ? 384 + row * 213 : 374 + row * 135, w: 156, h: isHero ? 186 : 105 };
+            const rect = { x: 22 + col * 170, y: 374 + row * 135, w: 156, h: isHero ? 116 : 105 };
             if (col === 0 && (!isHero || row === 0)) {
                 this.guideText(layer, C.qualityNames[def.quality], 24, rect.y - 15, 17, accent, 68);
                 p.line(90, rect.y - 15, 516, rect.y - 15, hex(accent, 0.35), 1);
             }
             p.rrFill(rect.x, rect.y + 4, rect.w, rect.h, 12, hex('#0a141a'));
             p.rrFillStroke(rect.x, rect.y, rect.w, rect.h, 12, hex('#1a303a'), hex(accent, 0.52), 1.2);
-            p.rrFill(rect.x + 2, rect.y + 2, rect.w - 4, isHero ? 129 : 73, 10, hex(accent, isHero ? 0.12 : 0.065));
-            p.ellipseFill(rect.x + 78, rect.y + (isHero ? 120 : 68), isHero ? 41 : 24, 4.5, hex('#0b171c', 0.6));
-            this.addGuidePortrait(layer, def.id, rect.x + 78, rect.y + (isHero ? 67 : 38), isHero ? 108 : 64);
-            this.guideText(layer, def.name, rect.x + 78, rect.y + (isHero ? 148 : 87), isHero ? 22 : 18);
-            if (isHero) this.guideText(layer, def.title, rect.x + 78, rect.y + 172, 13, '#e5bc96');
+            p.rrFill(rect.x + 2, rect.y + 2, rect.w - 4, 73, 10, hex(accent, isHero ? 0.12 : 0.065));
+            p.ellipseFill(rect.x + 78, rect.y + (68), 24, 4.5, hex('#0b171c', 0.6));
+            this.addGuidePortrait(layer, def.id, rect.x + 78, rect.y + (38), 64);
+            this.guideText(layer, def.name, rect.x + 78, rect.y + (87), isHero ? 22 : 18);
+            if (isHero) this.guideText(layer, def.title, rect.x + 78, rect.y + 106, 12, '#e5bc96');
             this.guideListActions.push({ id: 'unit:' + i, rect });
         }
     }
@@ -980,26 +1183,25 @@ export class GameController extends Component {
             this.guideText(layer, name, x + 12, 373, 14, '#d5c0b7', 116);
             this.guideText(layer, value, x + 12, 400, 19, '#f3d7b0', 120);
         }
-        p.rrFill(49, 437, 442, 60, 10, hex('#3b303c'));
-        this.guideText(layer, '常驻能力', 64, 454, 13, '#d5c0b7', 120);
-        this.guideText(layer, hero.trait, 64, 476, 17, '#f5ecdb', 405);
-        p.rrFillStroke(49, 509, 442, 82, 10, hex('#432f36'), hex(accent, 0.6), 1.4);
-        this.guideText(layer, '大招 · ' + hero.ultimate.name, 64, 532, 20, accent, 275);
-        this.guideText(layer, hero.ultimate.manaCost + ' 魔力', 430, 532, 15, '#9cddff');
-        this.guideText(layer, hero.ultimate.text, 64, 559, 16, '#f5ecdb', 406);
-        this.guideText(layer, '每次普攻回复 ' + C.heroMana.onAttack + ' 魔力，攒满后自动释放', 64, 579, 13, '#9cddff', 406);
-
-        this.guideText(layer, '合成配方', 52, 622, 18, '#f3d7b0', 115);
-        this.guideText(layer, '战斗中合成', 438, 622, 14, '#cbb2ab');
+        const level = R.heroLevelFromPoints(this.meta.points);
+        const abilities = [hero.skills[0], hero.skills[1], hero.ultimate, hero.skills[2]];
+        for (const [i, ability] of abilities.entries()) {
+            const y = 431 + i * 65;
+            p.rrFill(49, y, 442, 60, 9, hex('#3b303c'));
+            this.guideText(layer, ability.name, 62, y + 15, 17, accent, 210);
+            const lock = level < ability.level ? 'Lv.' + ability.level + ' 解锁' : '已解锁';
+            const mode = ability.manaCost ? ability.manaCost + ' 魔力 · ' : '';
+            this.guideText(layer, mode + lock, 407, y + 15, 13, '#a9dfff');
+            this.guideText(layer, ability.text, 62, y + 40, 13, '#f5ecdb', 417);
+        }
+        this.guideText(layer, '局外 Lv.' + level + ' / ' + C.heroGrowth.maxLevel, 61, 709, 16, accent, 172);
+        this.guideText(layer, '每 ' + C.heroGrowth.pointsPerLevel + ' 养成点提升 1 级', 389, 709, 14, '#cbb2ab');
         const materials = Object.entries(hero.recipe) as [string, number][];
         for (const [i, [id, count]] of materials.entries()) {
-            const unit = R.MINION[id];
-            const color = QUALITY_COLOR[unit.quality];
-            const x = 49 + i * 151;
-            p.rrFillStroke(x, 642, 140, 150, 10, hex('#362e38'), hex(color, 0.65), 1.2);
-            this.addGuidePortrait(layer, id, x + 70, 696, 76);
-            this.guideText(layer, unit.name + ' ×' + count, x + 70, 750, 17);
-            this.guideText(layer, C.qualityNames[unit.quality], x + 70, 775, 13, color);
+            const unit = R.MINION[id], x = 49 + i * 151;
+            p.rrFillStroke(x, 735, 140, 82, 10, hex('#362e38'), hex(QUALITY_COLOR[unit.quality], 0.65), 1.2);
+            this.addGuidePortrait(layer, id, x + 70, 762, 50);
+            this.guideText(layer, unit.name + ' ×' + count, x + 70, 800, 15);
         }
     }
 
@@ -1211,6 +1413,13 @@ export class GameController extends Component {
         const g = this.boardG;
         g.clear();
         const p = new Pen(g);
+        for (const [i, tile] of this.state.tiles.entries()) {
+            if (!tile) continue;
+            const r = R.cellRect(i);
+            const color = tile === 'attack' ? '#ffbc75' : '#78dbeb';
+            p.rrFillStroke(r.x + 4, r.y + 4, r.w - 8, r.h - 8, 7, hex(color, 0.17), hex(color, 0.85), 2);
+            p.circleFill(r.x + 9, r.y + 9, 3, hex(color));
+        }
         this.drawAttackRange(p);
         for (let i = 0; i < R.CELLS; i++) {
             const r = R.cellRect(i);
@@ -1326,10 +1535,17 @@ export class GameController extends Component {
         p.ellipseStroke(x, y + 19 * s, 19 * s, 6 * s, rgba(255, 215, 90, 0.9 * alpha / 255), 2.5 * s);
         this.putUnitImage(this.unitPool, hero.heroId, x, y + 20 * s, 46 * s, 46 * s, alpha);
         if (!ghost) {
-            const cost = R.HERO[hero.heroId].ultimate.manaCost;
-            const progress = (hero.mana ?? 0) / cost;
-            p.rrFill(x - 14 * s, y + 24 * s, 28 * s, 3.5 * s, 1.5, hex('#263448', alpha / 255));
-            if (progress > 0) p.rrFill(x - 14 * s, y + 24 * s, 28 * s * progress, 3.5 * s, 1.5, hex(progress >= 1 ? '#c5f4ff' : '#65baff', alpha / 255));
+            const stars = this.takeLabel(this.badgeLabels, this.unitLayer, 10);
+            stars.fontSize = 10; stars.lineHeight = 12; stars.color = hex('#ffe09b');
+            setText(stars, '★'.repeat(hero.stars || 1));
+            stars.node.setPosition(X(x), Y(y - 16 * s), 0);
+            if (R.heroUltimateUnlocked(hero)) {
+                const progress = Math.max(0, Math.min(1, (hero.mana ?? 0) / R.heroManaCost(hero)));
+                p.rrFillStroke(x - 21 * s, y + 25 * s, 42 * s, 6 * s, 3 * s,
+                    hex('#172135', alpha / 255), hex(progress >= 1 ? '#e6faff' : '#607a9a', alpha / 255), 1);
+                if (progress > 0) p.rrFill(x - 19.5 * s, y + 26.3 * s, 39 * s * progress, 3.4 * s, 1.6,
+                    hex(progress >= 1 ? '#c5f4ff' : '#65baff', alpha / 255));
+            }
         }
         // 装备标记
         hero.equips.forEach((it: any, i: number) => {
@@ -1440,9 +1656,6 @@ export class GameController extends Component {
             const label = m.type === 'boss' ? m.name : '精英野怪';
             this.mlabel(label, x, yy - 10, 13, '#ffffff');
         }
-        if (m.type === 'elite' && this.state.elite) {
-            this.mlabel(Math.ceil(this.state.elite.timer) + 's', x, yy - 24, 12, '#ffe066');
-        }
     }
 
     // ---------- 弹道、特效、伤害数字 ----------
@@ -1453,30 +1666,11 @@ export class GameController extends Component {
         const p = new Pen(g);
         this.resetPool(this.floatLabels);
         for (const field of s.heroEffects) {
-            if (field.kind === 'fire') {
-                const radius = field.radius * L.cell;
-                p.circleFill(field.x, field.y, radius, hex('#ff7842', 0.17));
-                p.circleStroke(field.x, field.y, radius, hex('#ffc077', 0.67), 1.8);
-            } else if (field.kind === 'frost') {
-                const reach = field.radius * L.cell;
-                for (const segment of R.PATH.segs) {
-                    const repeat = Math.floor((field.dist - reach - segment.start) / R.PATH.total);
-                    const start = segment.start + repeat * R.PATH.total;
-                    for (const offset of [start, start + R.PATH.total]) {
-                        const a = Math.max(offset, field.dist - reach), b = Math.min(offset + segment.len, field.dist + reach);
-                        if (b <= a) continue;
-                        const dx = (segment.b[0] - segment.a[0]) / segment.len;
-                        const dy = (segment.b[1] - segment.a[1]) / segment.len;
-                        const [x, y] = segment.a;
-                        p.line(x + dx * (a - offset), y + dy * (a - offset), x + dx * (b - offset), y + dy * (b - offset), hex('#9feaff', 0.55), 12);
-                    }
-                }
-            } else if (field.kind === 'ride') {
-                const pos = R.pathPos(field.dist);
-                p.ellipseFill(pos.x, pos.y, 16, 9, hex('#c89aff', 0.82));
-                p.poly([[pos.x - 7, pos.y - 2], [pos.x + 2, pos.y - 10], [pos.x + 1, pos.y - 3], [pos.x + 8, pos.y - 3],
-                    [pos.x - 2, pos.y + 7], [pos.x, pos.y]], hex('#fff0c2'));
-            }
+            if (!['firePatch', 'frostField', 'minionWind', 'minionStars'].includes(field.kind)) continue;
+            const frost = field.kind === 'frostField' || field.kind === 'minionWind';
+            const radius = field.radius * L.cell;
+            p.circleFill(field.x, field.y, radius, hex(frost ? '#72c8ff' : '#ff7842', 0.17));
+            p.circleStroke(field.x, field.y, radius, hex(frost ? '#b5edff' : '#ffc077', 0.67), 1.8);
         }
         for (const pr of s.projectiles) {
             const t = pr.t / pr.dur;
@@ -1581,7 +1775,7 @@ export class GameController extends Component {
         g.fillColor = hex(c1); g.roundRect(left, cy, w, h / 2 - 1, r); g.fill();
     }
 
-    private updateHud() {
+    private updateHud(dt = 0) {
         const s = this.state;
         const refs = this.hudRefs;
         setText(refs.waveText, 'WAVE ' + s.wave);
@@ -1595,65 +1789,54 @@ export class GameController extends Component {
         if (danger !== refs.skullDanger) this.drawSkullBox(danger);
         setText(refs.goldText, String(Math.floor(s.gold)));
         setText(refs.popText, R.population(s) + ' / ' + R.popCap(s));
-        setText(refs.costText, String(R.summonCost(s)));
+        setText(refs.costText, s.freeSummons > 0 ? '免费 ×' + s.freeSummons : String(R.summonCost(s)));
         refs.summonOpacity.opacity = R.canSummon(s).ok ? 255 : 200;
         setText(refs.bagCount, String(R.bagCount(s)));
 
-        // Boss
-        if (s.boss) {
+        // 自动登场的精英和 Boss 共用击杀倒计时
+        const challenge = s.boss ?? s.elite;
+        if (challenge) {
+            const remaining = s.boss ? s.boss.countdown : s.elite.timer;
             refs.bossBox.active = true;
-            const m = s.monsters.find((mm: any) => mm.uid === s.boss.uid);
-            setText(refs.bossName, s.boss.name);
-            this.drawHBar(refs.bossFill, -138, 4, 276, 12, m ? Math.max(0, m.hp / m.maxHp) : 0, '#ff7a8a', '#e02a48');
-            setText(refs.bossCd, '击杀倒计时 ' + Math.ceil(s.boss.countdown) + ' 秒' + (s.barPaused ? ' · 进度条已暂停' : ''));
+            setText(refs.bossName, s.boss ? s.boss.name : '精英野怪');
+            this.drawHBar(refs.bossFill, -138, 4, 276, 12, Math.max(0, remaining / challenge.total), '#ffdb9a', '#cb7139');
+            setText(refs.bossCd, '击杀倒计时 ' + Math.ceil(remaining) + ' 秒');
         } else refs.bossBox.active = false;
 
-        // 野怪按钮
-        const unlocked = s.wave >= C.rules.eliteFromWave;
-        refs.eliteOpacity.opacity = !unlocked ? 150 : (s.eliteCd > 0 || !!s.elite) ? 190 : 255;
-        setText(refs.eliteCd, !unlocked ? '第5波' : s.elite ? '挑战中' : s.eliteCd > 0 ? Math.ceil(s.eliteCd) + 's' : '');
-
         // 可合成传奇英雄时提示配方入口
-        const anyCraft = C.heroes.some((h: any) => R.recipeStatus(s, h.id).ok);
-        refs.recipeDot.active = anyCraft;
+        this.updateQuickHeroes();
 
-        // 等级与经验
-        setText(refs.levelText, String(s.level));
-        const need = R.xpToNext(s.level);
-        setText(refs.xpText, s.xp + ' / ' + need);
-        this.drawHBar(refs.xpFill, -46, -4, 92, 12, Math.min(1, s.xp / need), '#b8f27a', '#6cc23a');
-        if (this.levelPop > 0) {
-            this.levelPop = Math.max(0, this.levelPop - 1 / 30);
-            const k = 1 - this.levelPop; // 0 → 1
+        // 到下一张卡所需的击杀数
+        setText(refs.killRewardText, s.killRewardProgress + ' / ' + s.killRewardGoal);
+        this.drawHBar(refs.killRewardFill, -46, -4, 92, 12, s.killRewardProgress / s.killRewardGoal, '#b8f27a', '#6cc23a');
+        if (this.killRewardPop > 0) {
+            this.killRewardPop = Math.max(0, this.killRewardPop - 1 / 30);
+            const k = 1 - this.killRewardPop; // 0 → 1
             const sc = k < 0.4 ? 1 + 0.15 * (k / 0.4) : 1.15 - 0.15 * ((k - 0.4) / 0.6);
-            refs.levelBox.setScale(sc, sc, 1);
-        } else refs.levelBox.setScale(1, 1, 1);
+            refs.killRewardBox.setScale(sc, sc, 1);
+        } else refs.killRewardBox.setScale(1, 1, 1);
 
         // buff 列表
         const keys = Object.keys(s.buffs);
         setText(refs.buffList, keys.map((k) => R.BUFF[k].name + (s.buffs[k] > 1 ? ' ×' + s.buffs[k] : '')).join('   '));
 
-        const P = this.panels;
-        if ((s.status === 'buff' || s.status === 'levelbuff') && !P.buff.active) {
-            this.renderBuff();
-            P.buff.active = true;
-            this.hideToast();
-        }
+        this.updateLevelReward(dt);
         if ((s.status === 'victory' || s.status === 'defeat') && !this.ended) this.showEnd();
         if (s.selected != null && !s.cells[s.selected]) { s.selected = null; }
         this.updateCellActions();
+        this.updateUnitDetails();
     }
 
     // ---------- 提示 ----------
     private toast(text: string) {
-        if (this.panels.buff.active) return; // 3 选 1 面板打开时不显示提示，避免透出
+        if (this.levelRewardView) return; // 3 选 1 面板打开时不显示提示，避免透出
         const refs = this.hudRefs;
         setText(refs.toast, text);
         const w = Math.max(120, text.length * 22 + 40);
         const g: Graphics = refs.toastG;
         g.clear();
         g.fillColor = rgba(20, 10, 16, 0.88); g.roundRect(-w / 2, -24, w, 48, 14); g.fill();
-        placeCenter(refs.toastNode, 270, 672);
+        placeCenter(refs.toastNode, 270, this.quickHeroButtons.some(button => button.node.active) ? 721 : 672);
         refs.toastNode.active = true;
         this.toastTimer = 1.5;
     }
@@ -1666,7 +1849,8 @@ export class GameController extends Component {
             if (e.type === 'toast') this.toast(e.text);
             if (e.type === 'getitem') this.toast('获得装备：' + e.name);
             if (e.type === 'boss') this.toast('Boss 出现：' + e.name);
-            if (e.type === 'levelup') { this.toast('升级！Lv ' + e.level); this.levelPop = 1; }
+            if (e.type === 'elite') this.toast('精英野怪出现');
+            if (e.type === 'killRewardReady') { this.rewardFlightAge = 0; this.killRewardPop = 1; }
         }
         s.events.length = 0;
     }
@@ -1677,106 +1861,68 @@ export class GameController extends Component {
         const box: Node = refs.caBox;
         const s = this.state;
         const i = s.selected;
-        if (i == null || !s.cells[i] || this.view.dragFrom != null || this.modalOpen()) { box.active = false; this.hits.ca = null; return; }
+        if (s.status !== 'playing' || i == null || !s.cells[i] || this.view.dragFrom != null || this.modalOpen()) { box.active = false; this.hits.ca = null; return; }
         const c = s.cells[i];
         const r = R.cellRect(i);
         box.active = true;
-        let info = '';
-        let showMerge = false, showSell = false, sellText = '';
-        const chips: { text: string; high: boolean; k: number }[] = [];
-        if (c.kind === 'minion') {
-            const d = R.MINION[c.id];
-            info = d.name + '（' + C.qualityNames[d.quality] + '）×' + c.units.length;
-            showMerge = R.canMergeCell(s, i);
-            showSell = true;
-            sellText = '售出 +' + R.sellPrice(s, d.quality);
-            if (c.units.length === 3 && d.quality === TOP_QUALITY) info += ' · 最高品质不能再合成';
-        } else {
-            const d = R.HERO[c.heroId];
-            info = d.name + ' · 魔力 ' + (c.mana ?? 0) + '/' + d.ultimate.manaCost;
-            if (c.equips.length === 0) chips.push({ text: '未装备', high: false, k: -1 });
-            c.equips.forEach((it: any, k: number) => chips.push({ text: R.itemName(it) + ' ✕', high: it.tier === 'high', k }));
-        }
-        setText(refs.selInfo, info);
-        setText(refs.btnSell._label, sellText);
-        refs.btnMerge.active = showMerge;
-        refs.btnSell.active = showSell;
-
-        // 尺寸估算
-        const infoW = info.length * 15 + 4;
-        const mergeW = showMerge ? 70 : 0, sellW = showSell ? Math.max(80, sellText.length * 18 + 28) : 0;
-        ui(refs.btnSell).setContentSize(sellW || 80, 36);
-        let chipsW = 0;
-        const chipWs = chips.map((ch) => ch.text.length * 12 + 10);
-        chipWs.forEach((w) => chipsW += w + 4);
-        const btnsW = mergeW + sellW + (showMerge && showSell ? 6 : 0);
-        const w = Math.max(120, infoW, btnsW, chipsW) + 16;
-        const hasBtns = showMerge || showSell;
-        const h = 6 + 20 + 4 + (hasBtns ? 36 + 4 : 0) + (chips.length ? 22 + 4 : 0) + 2;
-        ui(box).setContentSize(w, h);
-
-        // 位置：第一行格子在下方弹出，其余在上方
-        let top = r.y - 8 - h;
-        if (r.y < 440) top = r.y + r.h + 8;
-        let cx = Math.max(90, Math.min(450, r.x + r.w / 2));
-        cx = Math.max(w / 2 + 4, Math.min(L.W - w / 2 - 4, cx));
-        placeCenter(box, cx, top + h / 2);
-
         const g: Graphics = refs.caG;
-        g.clear();
-        g.fillColor = rgba(30, 18, 26, 0.92); g.roundRect(-w / 2, -h / 2, w, h, 12); g.fill();
-        g.strokeColor = hex('#ffd36b'); g.lineWidth = 3; g.roundRect(-w / 2, -h / 2, w, h, 12); g.stroke();
-        refs.selInfo.node.setPosition(0, h / 2 - 6 - 10, 0);
-        const btnY = h / 2 - 6 - 20 - 4 - 18;
-        const hitMerge = showMerge ? this.nodeRect(refs.btnMerge) : null;
-        const hitSell = showSell ? this.nodeRect(refs.btnSell) : null;
-        if (showMerge && showSell) {
-            refs.btnMerge.setPosition(-(sellW + 6) / 2, btnY, 0);
-            refs.btnSell.setPosition((mergeW + 6) / 2, btnY, 0);
-        } else if (showMerge) refs.btnMerge.setPosition(0, btnY, 0);
-        else if (showSell) refs.btnSell.setPosition(0, btnY, 0);
-        // 重绘售出按钮宽度
-        this.resizeSmall(refs.btnSell, sellW || 80, 36, '#ff9a8a', '#e04a3a');
-
-        // 英雄装备
         const he: Node = refs.heroEquips;
-        he.removeAllChildren();
-        const chipHits: any[] = [];
-        if (chips.length) {
-            let x = -chipsW / 2;
-            const cy = -h / 2 + 6 + 11;
-            chips.forEach((ch, idx) => {
-                const cw = chipWs[idx];
-                const cn = mkNode('HE', he, cw, 20);
-                cn.setPosition(x + cw / 2, cy, 0);
-                const cg = cn.addComponent(Graphics);
-                cg.fillColor = hex(ch.high ? '#ffb347' : '#cfe8ff'); cg.roundRect(-cw / 2, -10, cw, 20, 6); cg.fill();
-                mkLabel('T', cn, ch.text, { size: 12, color: '#1d2430', bold: false });
-                if (ch.k >= 0) {
-                    const wp = cn.worldPosition;
-                    const lp = ui(this.stage).convertToNodeSpaceAR(wp);
-                    chipHits.push({ k: ch.k, rect: { x: lp.x + L.W / 2 - cw / 2, y: L.H / 2 - lp.y - 10, w: cw, h: 20 } });
-                }
-                x += cw + 4;
-            });
+        const cx = r.x + r.w / 2;
+        if (c.kind === 'minion') {
+            g.clear();
+            if (he.active) refs.heroEquipKey = null;
+            he.active = false;
+            const cy = r.y + r.h / 2;
+            const sellY = r.y - 23;
+            const canMerge = R.canMergeCell(s, i);
+            placeCenter(box, cx, cy);
+            refs.btnSell.active = true;
+            refs.btnSell.setPosition(0, cy - sellY, 0);
+            refs.btnMerge.active = canMerge;
+            refs.btnMerge.setPosition(0, -r.h / 2 - 11, 0);
+            this.hits.ca = {
+                merge: canMerge ? this.nodeRect(refs.btnMerge) : null,
+                sell: this.nodeRect(refs.btnSell),
+                box: null,
+            };
+            return;
         }
-        this.hits.ca = {
-            merge: showMerge ? this.nodeRect(refs.btnMerge) : null,
-            sell: showSell ? this.nodeRect(refs.btnSell) : null,
-            chips: chipHits,
-            box: { x: cx - w / 2, y: top, w, h },
-        };
-        void hitMerge; void hitSell;
-    }
 
-    private resizeSmall(n: Node, w: number, h: number, top: string, bottom: string) {
-        ui(n).setContentSize(w, h);
-        const g = n.getComponent(Graphics)!;
-        g.clear();
-        g.fillColor = hex('#3b2430'); g.roundRect(-w / 2, -h / 2 - 3, w, h, 10); g.fill();
-        g.fillColor = hex(bottom); g.roundRect(-w / 2, -h / 2, w, h, 10); g.fill();
-        g.fillColor = hex(top); g.roundRect(-w / 2 + 3, 0, w - 6, h / 2 - 3, 7); g.fill();
-        g.strokeColor = hex('#3b2430'); g.lineWidth = 3; g.roundRect(-w / 2, -h / 2, w, h, 10); g.stroke();
+        refs.btnMerge.active = false;
+        refs.btnSell.active = false;
+        he.active = true;
+        const equipKey = c.equips.map((item: any) => item.uid).join(',');
+        if (refs.heroEquipKey !== equipKey) {
+            refs.heroEquipKey = equipKey;
+            for (const child of he.children.slice()) { child.removeFromParent(); child.destroy(); }
+            const chips = c.equips.map((item: any) => ({ text: R.itemName(item), high: item.tier === 'high' }));
+            if (!chips.length) chips.push({ text: '未装备', high: false });
+            const widths = chips.map((chip: { text: string }) => chip.text.length * 12 + 12);
+            const total = widths.reduce((sum: number, width: number) => sum + width, 0) + 4 * (chips.length - 1);
+            ui(he).setContentSize(total, 20);
+            let x = -total / 2;
+            for (const [index, chip] of chips.entries()) {
+                const width = widths[index];
+                const tag = this.panelBg('Equipment', he, width, 20, hex(chip.high ? '#ffb347' : '#cfe8ff'), undefined, 0, 6).node;
+                tag.setPosition(x + width / 2, 0, 0);
+                mkLabel('Name', tag, chip.text, { size: 12, color: '#1d2430' });
+                x += width + 4;
+            }
+            const w = total + 10;
+            ui(box).setContentSize(w, 28);
+            g.clear();
+            g.fillColor = hex('#211b28', 0.94); g.roundRect(-w / 2, -14, w, 28, 7); g.fill();
+            g.strokeColor = hex('#a98f65'); g.lineWidth = 1.5;
+            g.roundRect(-w / 2, -14, w, 28, 7); g.stroke();
+        }
+        const half = ui(box).width / 2 + 4;
+        const tooltipY = r.y - 26 < UNIT_DETAIL_RECT.y + UNIT_DETAIL_RECT.h ? r.y + r.h + 22 : r.y - 21;
+        placeCenter(box, Math.max(half, Math.min(L.W - half, cx)), tooltipY);
+        this.hits.ca = {
+            merge: null,
+            sell: null,
+            box: this.nodeRect(box),
+        };
     }
 
     // 节点在 Stage 逻辑坐标（浏览器方向）中的矩形
@@ -1788,12 +1934,22 @@ export class GameController extends Component {
 
     private modalOpen(): boolean {
         const P = this.panels;
-        return this.home.active || this.guide.active || P.pause.active || P.end.active || P.buff.active || this.recipePanel.active;
+        return this.home.active || this.guide.active || P.pause.active || P.end.active
+            || P.levelChoices.active || this.recipePanel.active;
     }
 
     // ---------- 配方 ----------
-    private get recipeCount(): number {
-        return this.recipeTab === 'heroes' ? C.heroes.length : EQUIPMENT_RECIPES.length;
+    private recipeOrder() {
+        return this.recipeTab === 'heroes' ? R.heroRecipeOrder(this.state) : R.equipmentRecipeOrder(this.state);
+    }
+
+    private recipeStateSignature(): string {
+        const s = this.state;
+        if (this.recipeTab === 'equipment') return s.bag.map((item: any) => item?.base ?? '').join('|');
+        return s.status + '|' + s.cells.map((cell: any) => {
+            if (!cell) return '';
+            return cell.kind === 'hero' ? cell.heroId + ':' + (cell.stars ?? 1) : cell.id + ':' + cell.units.length;
+        }).join('|');
     }
 
     private recipeIcon(parent: Node, frame: SpriteFrame | undefined, x: number, y: number, size: number) {
@@ -1823,18 +1979,22 @@ export class GameController extends Component {
         const button = (id: string, label: string, rect: Rect, selected = false, enabled = true) =>
             this.guideButton(layer, p, this.recipeActions, id, label, rect, selected, enabled);
 
-        p.rrFillStroke(7, 512, 526, 465, 19, hex('#202d38'), hex('#55697b'), 2);
+        const bounds = RECIPE_PANEL_RECT;
+        p.rrFillStroke(bounds.x, bounds.y, bounds.w, bounds.h, 19, hex('#202d38'), hex('#55697b'), 2);
         p.rrFill(19, 560, 502, 209, 13, hex('#15212c'));
         p.rrFill(18, 888, 504, 58, 12, hex('#151f29'));
         text('配方', 25, 538, 26, '#f3d6a0', 150);
 
         const isHero = this.recipeTab === 'heroes';
-        const index = this.recipeSelection[this.recipeTab];
+        const order = this.recipeOrder();
+        const selectedPosition = Math.max(0, order.findIndex((entry: any) => entry.index === this.recipeSelection[this.recipeTab]));
+        const selected = order[selectedPosition];
+        const index = selected.index;
+        this.recipeSelection[this.recipeTab] = index;
+        this.recipeSig = this.recipeStateSignature();
         const counts = isHero ? R.countMinions(this.state) : {};
-        const start = Math.floor(index / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
-        if (!isHero) {
-            text((start / RECIPE_PAGE_SIZE + 1) + ' / ' + Math.ceil(this.recipeCount / RECIPE_PAGE_SIZE), 482, 538, 14, '#a7bccd');
-        }
+        const start = Math.floor(selectedPosition / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
+        text((start / RECIPE_PAGE_SIZE + 1) + ' / ' + Math.ceil(order.length / RECIPE_PAGE_SIZE), 482, 538, 14, '#a7bccd');
         const makeMaterial = (frame: SpriteFrame | undefined, name: string, i: number, ready?: boolean, caption?: string) => {
             const x = 35 + i * 92;
             const edge = ready == null ? '#547164' : ready ? '#80d893' : '#606878';
@@ -1852,9 +2012,13 @@ export class GameController extends Component {
         if (isHero) {
             const hero = C.heroes[index];
             const materials = Object.entries(hero.recipe) as [string, number][];
-            const canCraft = this.state.status === 'playing' && R.recipeStatus(this.state, hero.id).ok;
+            const status = selected.status;
+            const canCraft = this.state.status === 'playing' && status.ok;
+            const action = status.stars >= C.heroGrowth.maxStars ? '已满星'
+                : !status.hasRoom && !status.missing.length ? '棋盘无空格'
+                : status.stars === 0 ? '合成英雄' : '升至 ' + (status.stars + 1) + ' 星';
             this.recipeIcon(layer, this.frames[hero.id], 68, 612, 78);
-            text(hero.name + ' · ' + hero.title, 122, 584, 22, '#ffc17a', 375);
+            text(hero.name + (status.stars ? ' · ' + status.stars + ' 星' : ' · ' + hero.title), 122, 584, 22, '#ffc17a', 375);
             text('基础攻击力 ' + hero.atk + '   基础攻速 ' + (1 / hero.interval).toFixed(2) + ' 次/秒   射程 ' + hero.range + ' 格', 123, 610, 14, '#c1d6e3', 380);
             text(hero.trait, 123, 634, 15, '#edf1f0', 380);
             text(hero.ultimate.name + ' · ' + hero.ultimate.manaCost + ' 魔力 · ' + hero.ultimate.text, 123, 657, 14, '#a9dfff', 380);
@@ -1862,7 +2026,7 @@ export class GameController extends Component {
                 const have = readyCount(id, needed);
                 makeMaterial(this.frames[id], R.MINION[id].name, i, have >= needed, have + '/' + needed);
             });
-            button('craft', '合成英雄', { x: 355, y: 694, w: 148, h: 42 }, canCraft, canCraft);
+            button('craft', action, { x: 355, y: 694, w: 148, h: 42 }, canCraft, canCraft);
         } else {
             const recipe = EQUIPMENT_RECIPES[index];
             const [first, second] = recipe.materials;
@@ -1872,12 +2036,14 @@ export class GameController extends Component {
             if (!recipe.random) {
                 text(EQUIPMENT_MATERIALS[first].bonus + ' · ' + EQUIPMENT_MATERIALS[second].bonus, 123, 656, 14, '#a9dfff', 375);
             }
-            recipe.materials.forEach((id, i) => makeMaterial(this.equipmentFrames[id], EQUIPMENT_MATERIALS[id].name, i));
-            text('装备配方预览', 435, 716, 15, '#a7bccd');
+            recipe.materials.forEach((id, i) => makeMaterial(this.equipmentFrames[id], EQUIPMENT_MATERIALS[id].name, i, selected.ready[i]));
+            text(selected.missing === 0 ? '可在背包合成' : '缺 ' + selected.missing + ' 件材料', 435, 716, 15,
+                selected.missing === 0 ? '#a7efa0' : '#a7bccd');
         }
 
-        for (let i = start; i < Math.min(this.recipeCount, start + RECIPE_PAGE_SIZE); i++) {
-            const x = 49 + (i - start) * 74;
+        for (const [offset, row] of order.slice(start, start + RECIPE_PAGE_SIZE).entries()) {
+            const i = row.index;
+            const x = 49 + offset * 74;
             const rect = { x, y: 784, w: 68, h: 87 };
             const chosen = index === i;
             p.rrFillStroke(x, rect.y, rect.w, rect.h, 9, hex(chosen ? '#314958' : '#182530'), hex(chosen ? '#e6c283' : '#435769'), chosen ? 2 : 1);
@@ -1885,18 +2051,13 @@ export class GameController extends Component {
             const frame = hero ? this.frames[hero.id] : this.equipmentFrames[EQUIPMENT_MATERIALS.length + i];
             this.recipeIcon(layer, frame, x + 34, 813, 48);
             text(hero?.name ?? EQUIPMENT_RECIPES[i].name, x + 34, 844, 12, '#edf0f5');
-            if (hero) {
-                const materials = Object.entries(hero.recipe) as [string, number][];
-                const total = materials.reduce((sum, [, needed]) => sum + needed, 0);
-                const have = materials.reduce((sum, [id, needed]) => sum + readyCount(id, needed), 0);
-                text(have + '/' + total, x + 34, 860, 11, have === total ? '#a7efa0' : '#afc2d1');
-            }
+            const maxStars = hero && row.status.stars >= C.heroGrowth.maxStars;
+            const ready = hero ? row.status.ok : row.missing === 0;
+            text(maxStars ? '已满星' : row.have + '/' + row.total, x + 34, 860, 11, ready ? '#a7efa0' : '#afc2d1');
             this.recipeActions.push({ id: 'select:' + i, rect });
         }
-        if (!isHero) {
-            button('previous', '‹', { x: 12, y: 801, w: 30, h: 46 }, false, start > 0);
-            button('next', '›', { x: 498, y: 801, w: 30, h: 46 }, false, start + RECIPE_PAGE_SIZE < this.recipeCount);
-        }
+        button('previous', '‹', { x: 12, y: 801, w: 30, h: 46 }, false, start > 0);
+        button('next', '›', { x: 498, y: 801, w: 30, h: 46 }, false, start + RECIPE_PAGE_SIZE < order.length);
         button('close', '×', { x: 25, y: 897, w: 43, h: 40 });
         button('heroes', '传奇英雄', { x: 80, y: 897, w: 207, h: 40 }, isHero);
         button('equipment', '装备', { x: 299, y: 897, w: 211, h: 40 }, !isHero);
@@ -1904,6 +2065,37 @@ export class GameController extends Component {
 
     private recipeActionAt(point: { x: number; y: number }): string | null {
         return this.recipeActions.find(action => inRect(point, action.rect))?.id ?? null;
+    }
+
+    private updateQuickHeroes() {
+        const s = this.state;
+        const counts = R.countMinions(s);
+        const ready = C.heroes.map(hero => ({ hero, status: R.recipeStatus(s, hero.id, counts) }))
+            .filter(entry => entry.status.ok);
+        this.hudRefs.recipeDot.active = ready.length > 0;
+        const visible = this.started && s.status === 'playing' && !this.modalOpen() && !this.panels.bag.active;
+        this.quickHeroButtons.forEach((button, i) => {
+            const entry = ready[i];
+            button.node.active = visible && !!entry;
+            if (!button.node.active) return;
+            button.heroId = entry.hero.id;
+            button.portrait.node.active = !!this.frames[button.heroId];
+            if (button.portrait.spriteFrame !== this.frames[button.heroId]) {
+                this.setGuidePortrait({ sprite: button.portrait, id: button.heroId, size: 32 });
+            }
+            setText(button.label, entry.status.stars ? '升星' : '合成');
+            placeCenter(button.node, 270 + (i - (ready.length - 1) / 2) * 43, 666);
+        });
+    }
+
+    private craftBattleHero(heroId: string) {
+        const result = R.craftHero(this.state, heroId);
+        if (result.upgraded) this.updateLevelReward();
+        else if (result.ok) {
+            this.recipeSelection.heroes = null;
+            this.toast('合成英雄：' + R.HERO[heroId].name);
+        }
+        this.updateQuickHeroes();
     }
 
     private handleRecipeAction(action: string) {
@@ -1917,15 +2109,17 @@ export class GameController extends Component {
         } else if (action.startsWith('select:')) {
             this.recipeSelection[this.recipeTab] = Number(action.slice(7));
         } else if (action === 'previous' || action === 'next') {
+            const order = this.recipeOrder();
             const index = this.recipeSelection[this.recipeTab];
-            const last = Math.floor((this.recipeCount - 1) / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
+            const position = Math.max(0, order.findIndex((entry: any) => entry.index === index));
+            const last = Math.floor((order.length - 1) / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
             const step = action === 'next' ? RECIPE_PAGE_SIZE : -RECIPE_PAGE_SIZE;
-            const start = Math.floor(index / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
-            this.recipeSelection[this.recipeTab] = Math.min(last, Math.max(0, start + step));
+            const start = Math.floor(position / RECIPE_PAGE_SIZE) * RECIPE_PAGE_SIZE;
+            this.recipeSelection[this.recipeTab] = order[Math.min(last, Math.max(0, start + step))].index;
         } else if (action === 'craft' && this.recipeTab === 'heroes') {
-            const hero = C.heroes[this.recipeSelection.heroes];
-            const result = R.craftHero(this.state, hero.id);
-            if (result.ok) this.toast('合成英雄：' + hero.name);
+            const index = this.recipeSelection.heroes;
+            if (index == null) return;
+            this.craftBattleHero(C.heroes[index].id);
         }
         this.renderRecipes();
     }
@@ -1976,9 +2170,13 @@ export class GameController extends Component {
             this.drawSlot(P.bagSlots[i], it, this.bagSel === i, dropSlot === i && dropSlot !== this.bdrag.slot);
         });
         setText(P.bagHeadCount, R.bagCount(s) + ' / ' + C.rules.bagSize);
-        const selected = this.bagSel == null ? null : s.bag[this.bagSel];
+        const held = this.bdrag?.item;
+        P.bagSellPrice.node.active = Boolean(held);
+        if (held) setText(P.bagSellPrice, '+' + R.equipmentSalePrice(held) + ' 金币');
+        const preview = dropSlot >= 0 ? R.previewEquipmentMerge(held, s.bag[dropSlot]) : null;
+        const selected = preview ?? (this.bagSel == null ? null : s.bag[this.bagSel]);
         const description = selected ? equipmentDesignDescription(battleEquipmentArtwork(selected)) : '点击装备查看属性';
-        setText(P.bagDetailName, R.itemName(selected));
+        setText(P.bagDetailName, (preview ? '合成预览 · ' : '') + R.itemName(selected));
         setText(P.bagDetail, description);
         this.drawBagSell();
     }
@@ -1986,34 +2184,208 @@ export class GameController extends Component {
         if (it) this.paintEquipmentIcon(this.panels.ghostArtwork, it);
     }
 
-    // ---------- buff ----------
-    private renderBuff() {
-        const s = this.state;
+    private buildLevelReward() {
         const P = this.panels;
-        const isLevel = s.status === 'levelbuff';
-        setText(P.buffTitle, isLevel ? '升级奖励 · Lv ' + s.level : 'Boss 奖励 · 选择一个增益');
-        P.buffTitle.color = hex(isLevel ? '#b8f27a' : '#ffffff');
-        setText(P.buffSub, isLevel
-            ? '选择一个增益，选完继续当前战斗' + (s.pendingLevelUps > 0 ? '（之后还有 ' + s.pendingLevelUps + ' 次升级选择）' : '')
-            : '选择一个增益，选完进入下一波');
-        P.buffCards.forEach((card: any, k: number) => {
-            const b = s.buffChoices[k];
-            card.node.active = !!b;
-            if (!b) return;
-            card.id = b.id;
-            const rand = b.id === 'randequip';
-            setText(card.nm, (rand ? '🎁 ' : '') + b.name);
-            setText(card.ds, b.desc);
-            const g: Graphics = card.g;
-            const w = 442, h = 92;
-            g.clear();
-            g.fillColor = hex(rand ? '#276048' : '#4a2f66'); g.roundRect(-w / 2, -h / 2, w, h, 16); g.fill();
-            g.fillColor = hex(rand ? '#3f8a6a' : '#6a4a8a'); g.roundRect(-w / 2 + 4, 0, w - 8, h / 2 - 4, 12); g.fill();
-            g.strokeColor = hex('#ffd36b'); g.lineWidth = 4; g.roundRect(-w / 2, -h / 2, w, h, 16); g.stroke();
+        const button = mkNode('PendingRewards', this.hud, 112, 44);
+        placeCenter(button, 472, 129);
+        const glow = mkNode('Glow', button);
+        const g = glow.addComponent(Graphics);
+        g.strokeColor = hex('#ecd6ff'); g.lineWidth = 3;
+        g.roundRect(-56, -23, 112, 46, 11); g.stroke();
+        const face = this.panelBg('Face', button, 106, 40, hex('#42345f'), hex('#d9bcff'), 2, 9).node;
+        P.rewardButton = button;
+        P.rewardButtonFace = face;
+        P.rewardGlow = glow.addComponent(UIOpacity);
+        P.rewardCount = mkLabel('Count', face, '', { size: 17, color: '#fff1ca' });
+        P.rewardFlight = this.panelBg('FlyingCard', this.hud, 24, 32, hex('#7853aa'), hex('#ecd6ff'), 2, 5).node;
+        mkLabel('Mark', P.rewardFlight, '✦', { size: 15, color: '#fff1ca' });
+        button.active = false;
+        P.rewardFlight.active = false;
+
+        const choices = this.mask('LevelRewardChoices');
+        const surface = new Pen(choices.getComponent(Graphics)!);
+        surface.rectFill(0, 0, L.W, L.H, hex('#1e233b'));
+        for (let y = 20; y < L.H; y += 88) {
+            surface.line(0, y, L.W, y + 145, hex('#778dbc', 0.10), 1);
+            surface.line(0, y, L.W, y - 145, hex('#778dbc', 0.08), 1);
+        }
+        surface.line(54, 233, 486, 233, hex('#63818f'), 1.2);
+        const title = mkLabel('RewardTitle', choices, '', { size: 33, color: '#ffdfad' });
+        placeCenter(title.node, 270, 200);
+        P.levelSubtitle = mkLabel('RewardSubtitle', choices, '选择一张奖励卡', { size: 17, color: '#c8d9e8' });
+        placeCenter(P.levelSubtitle.node, 270, 251);
+        P.levelTitle = title;
+        P.levelCards = Array.from({ length: 3 }, (_, i) => {
+            const node = mkNode('LevelCard' + i, choices, 150, 326);
+            placeTL(node, 35 + 160 * i, 296);
+            const g = node.addComponent(Graphics);
+            const glyph = mkLabel('Emblem', node, '', { size: 47 });
+            glyph.node.setPosition(0, 84, 0);
+            const name = mkLabel('Name', node, '', { size: 17, color: '#ffebcf', w: 132, h: 44, wrap: true });
+            name.overflow = Label.Overflow.SHRINK;
+            name.node.setPosition(0, 19, 0);
+            const desc = mkLabel('Description', node, '', { size: 15, w: 122, h: 128, wrap: true, lh: 21, bold: false });
+            desc.overflow = Label.Overflow.SHRINK;
+            desc.node.setPosition(0, -69, 0);
+            const portraitNode = mkNode('TargetPortrait', node);
+            portraitNode.setPosition(0, -203, 0);
+            const portrait = portraitNode.addComponent(Sprite);
+            portrait.sizeMode = Sprite.SizeMode.CUSTOM;
+            return { node, g, glyph, name, desc, portrait, id: '' };
         });
+        const refresh = this.panelBg('Refresh', choices, 152, 49, hex('#303b52'), hex('#7895a3'), 2, 10).node;
+        placeTL(refresh, 34, 848);
+        const refreshText = mkLabel('Label', refresh, '', { size: 16, color: '#eaf8fb' });
+        P.levelRefresh = refresh;
+        P.levelRefreshText = refreshText;
+        P.levelDetailsButton = this.makeLevelTool(choices, 'Details', 'details', 776);
+        P.levelPeekButton = this.makeLevelTool(choices, 'Peek', 'eye', 848);
+        P.levelChoices = choices;
     }
 
-    // ---------- 暂停 / 开始 / 结算 ----------
+    private makeLevelTool(parent: Node, name: string, kind: 'details' | 'eye', y: number) {
+        const { node, g } = this.panelBg(name, parent, 54, 49, hex('#303b52'), hex('#7895a3'), 2, 10);
+        placeTL(node, 452, y);
+        g.strokeColor = hex('#eaf8fb'); g.lineWidth = 2.5;
+        if (kind === 'details') {
+            g.circle(-3, 3, 8); g.stroke();
+            g.moveTo(3, -3); g.lineTo(11, -11); g.stroke();
+        } else {
+            g.moveTo(-14, 0); g.quadraticCurveTo(0, 16, 14, 0); g.quadraticCurveTo(0, -16, -14, 0); g.close(); g.stroke();
+            g.fillColor = hex('#eaf8fb'); g.circle(0, 0, 4); g.fill();
+        }
+        return node;
+    }
+
+    private renderLevelChoices() {
+        const s = this.state, P = this.panels;
+        const showDetails = this.levelRewardPress?.action === 'details';
+        const tier = s.buffChoices[0]?.tier;
+        const boss = s.status === 'buff';
+        const canRefresh = R.canRefreshLevelReward(s);
+        const starReward = s.status === 'herobuff';
+        const title = boss ? 'Boss 奖励' : starReward ? '升星奖励' : '击杀奖励';
+        P.levelRefresh.active = !starReward;
+        setText(P.levelTitle, title + (tier ? ' · ' + tier + ' 阶' : ''));
+        setText(P.levelSubtitle, boss ? '选择一张卡，进入下一波' : '选择一张奖励卡');
+        setText(P.levelRefreshText, canRefresh ? '刷新 · 1 次' : s.levelRewardRefreshes ? '候选不足' : '已刷新');
+        P.levelRefreshText.color = hex(canRefresh ? '#eaf8fb' : '#a2a9b6');
+        for (const [i, card] of P.levelCards.entries()) {
+            const buff = s.buffChoices[i];
+            card.node.active = Boolean(buff);
+            if (!buff) continue;
+            card.id = buff.id;
+            const style = LEVEL_CARD_DETAILS[buff.id];
+            const color = style?.color ?? '#e4c2a6';
+            const g: Graphics = card.g;
+            g.clear();
+            g.fillColor = hex(showDetails ? '#252b3d' : '#302a46');
+            g.roundRect(-75, -163, 150, 326, 13); g.fill();
+            g.fillColor = hex(color, showDetails ? 0.08 : 0.14);
+            g.roundRect(-69, 46, 138, 110, 8); g.fill();
+            g.strokeColor = hex(color, 0.82); g.lineWidth = 2;
+            g.roundRect(-75, -163, 150, 326, 13); g.stroke();
+            g.moveTo(-61, -7); g.lineTo(61, -7); g.stroke();
+            setText(card.glyph, buff.glyph ?? style?.glyph ?? buff.name.charAt(0));
+            card.glyph.color = hex(color, showDetails ? 0.45 : 1);
+            const targetUid = starReward ? s.heroBuffUid : buff.targetUid;
+            const target = targetUid == null ? null : s.cells[R.findHeroByUid(s, targetUid)];
+            card.portrait.node.active = !!target;
+            if (target) this.setGuidePortrait({ sprite: card.portrait, id: target.heroId, size: 65 });
+            setText(card.name, target ? buff.name + '\n给 ' + R.HERO[target.heroId].name : buff.name);
+            const description = showDetails ? buff.detail ?? style?.text ?? buff.desc : buff.desc;
+            setText(card.desc, description + (showDetails && buff.oncePerRun ? '\n本局限领一次' : ''));
+        }
+    }
+
+    private updateLevelReward(dt = 0) {
+        const P = this.panels, s = this.state;
+        const phase = s.status === 'killbuff' || s.status === 'buff' || s.status === 'herobuff' ? s.status : '';
+        if (phase !== this.levelRewardView) {
+            this.levelRewardView = phase;
+            this.levelRewardPress = null;
+            this.levelPeekTouch = null;
+            this.levelPeekInspect = null;
+            if (phase) {
+                P.bag.active = false;
+                this.bagOpen = false;
+                P.ghost.active = false;
+                this.bdrag = null;
+                this.recipePanel.active = false;
+                this.ptr = null;
+                this.touchUI = null;
+                this.view.dragFrom = null;
+                this.view.dragPos = null;
+                this.view.dropTarget = null;
+                this.hideToast();
+            }
+            if (phase) this.renderLevelChoices();
+        }
+        P.levelChoices.active = Boolean(phase) && this.levelPeekTouch === null;
+        const canClaim = this.started && !this.paused && s.status === 'playing' && s.pendingKillRewards > 0;
+        P.rewardButton.active = canClaim;
+        this.rewardFlightAge = Math.min(1, this.rewardFlightAge + dt);
+        P.rewardFlight.active = canClaim && this.rewardFlightAge < 0.55;
+        if (canClaim) {
+            this.rewardButtonAge += dt;
+            const pulse = Math.sin(this.rewardButtonAge * 4);
+            P.rewardGlow.opacity = Math.round(125 + pulse * 85);
+            P.rewardButtonFace.setPosition(0, pulse * 2, 0);
+            setText(P.rewardCount, '卡牌 ×' + s.pendingKillRewards);
+        }
+        if (P.rewardFlight.active) {
+            const t = this.rewardFlightAge / 0.55;
+            placeCenter(P.rewardFlight, 464 + 8 * t - 48 * Math.sin(Math.PI * t), 57 + 72 * t);
+            P.rewardFlight.setScale(1 - 0.45 * t, 1 - 0.45 * t, 1);
+        }
+    }
+
+    private levelRewardHit(p: { x: number; y: number }): string {
+        const P = this.panels;
+        if (!P.levelChoices.active) return '';
+        if (inRect(p, this.nodeRect(P.levelPeekButton))) return 'peek';
+        if (inRect(p, this.nodeRect(P.levelDetailsButton))) return 'details';
+        if (P.levelRefresh.active && inRect(p, this.nodeRect(P.levelRefresh))) return R.canRefreshLevelReward(this.state) ? 'refresh' : '';
+        for (const card of P.levelCards) if (card.node.active && inRect(p, this.nodeRect(card.node))) return 'choose:' + card.id;
+        return '';
+    }
+
+    private endLevelRewardTouch(id: number, p?: { x: number; y: number }) {
+        if (this.levelPeekTouch === id) {
+            this.levelPeekTouch = null;
+            this.levelPeekInspect = null;
+            this.updateLevelReward();
+            return;
+        }
+        if (this.levelPeekInspect?.id === id) {
+            const cell = this.levelPeekInspect.cell;
+            this.levelPeekInspect = null;
+            if (p && cell === this.cellAt(p)) {
+                this.state.selected = this.state.cells[cell] ? cell : null;
+                this.updateUnitDetails();
+            }
+            return;
+        }
+        const press = this.levelRewardPress;
+        if (!press || press.id !== id) return;
+        this.levelRewardPress = null;
+        if (press.action === 'details') {
+            this.renderLevelChoices();
+            return;
+        }
+        if (!p || press.action !== this.levelRewardHit(p)) return;
+        if (press.action === 'refresh') {
+            if (R.refreshLevelReward(this.state)) this.renderLevelChoices();
+        } else if (press.action.startsWith('choose:')) {
+            const card = press.action.slice(7);
+            if (this.state.status === 'buff') R.chooseBuff(this.state, card);
+            else if (this.state.status === 'herobuff') R.chooseHeroCard(this.state, card);
+            else R.chooseKillReward(this.state, card);
+        }
+        this.updateLevelReward();
+    }
+
+    // ---------- buff ----------
     private finishIfNeeded() {
         if (this.ended) return;
         this.ended = true;
@@ -2035,15 +2407,22 @@ export class GameController extends Component {
         P.end.active = true;
     }
     private newGame() {
-        this.state = R.createGame({ metaPopBonus: R.metaBonusFromPoints(this.meta.points) });
+        this.state = R.createGame({
+            metaPopBonus: R.metaBonusFromPoints(this.meta.points),
+            heroLevel: R.heroLevelFromPoints(this.meta.points),
+            minionLevel: R.heroLevelFromPoints(this.meta.points),
+            minionLevels: this.meta.minionLevels,
+        });
         this.ended = false; this.paused = false;
+        this.rewardFlightAge = 1;
+        this.rewardButtonAge = 0;
+        this.killRewardPop = 0;
         const P = this.panels;
         P.end.active = false;
         P.pause.active = false;
-        P.buff.active = false;
         this.recipePanel.active = false;
         this.recipeTab = 'heroes';
-        this.recipeSelection = { heroes: 0, equipment: 0 };
+        this.recipeSelection = { heroes: null, equipment: null };
         this.recipeTouchX = null;
         P.bag.active = false;
         P.ghost.active = false;
@@ -2051,7 +2430,10 @@ export class GameController extends Component {
         this.bagOpen = false;
         this.ptr = null; this.bdrag = null; this.bagSel = null;
         this.state.selected = null;
+        this.inspectedUid = null; this.inspectedAbility = null;
+        this.unitDetails.summary.active = false; this.unitDetails.tooltip.active = false;
         this.view.dragFrom = null; this.view.dragPos = null; this.view.dropTarget = null;
+        this.updateLevelReward();
     }
 
 
@@ -2081,6 +2463,24 @@ export class GameController extends Component {
         const p = this.stagePoint(ev);
         const P = this.panels;
         const s = this.state;
+        if (this.levelRewardView) {
+            const id = ev.getID();
+            if (this.levelPeekTouch !== null) {
+                if (id !== this.levelPeekTouch && this.levelPeekInspect === null) {
+                    this.levelPeekInspect = { id, cell: this.cellAt(p) };
+                }
+            } else if (this.levelRewardPress === null) {
+                const action = this.levelRewardHit(p);
+                if (action === 'peek') {
+                    this.levelPeekTouch = id;
+                    this.updateLevelReward();
+                } else if (action) {
+                    this.levelRewardPress = { id, action };
+                    if (action === 'details') this.renderLevelChoices();
+                }
+            }
+            return;
+        }
         this.touchUI = null;
         this.recipeTouchX = null;
 
@@ -2101,13 +2501,14 @@ export class GameController extends Component {
             else if (inRect(p, this.nodeRect(P.pauseHome))) this.touchUI = 'returnHome';
             return;
         }
-        if (P.buff.active) {
-            for (const card of P.buffCards) if (card.node.active && inRect(p, this.nodeRect(card.node))) { this.touchUI = 'buff:' + card.id; return; }
+        if (!this.ptr && !this.bdrag && P.rewardButton.active && inRect(p, this.nodeRect(P.rewardButton))) {
+            this.touchUI = 'openKillReward';
+            this.rewardTouchId = ev.getID();
             return;
         }
         if (this.recipePanel.active) {
-            this.touchUI = this.recipeActionAt(p);
-            if (this.recipeTab === 'equipment' && inRect(p, RECIPE_RAIL)) this.recipeTouchX = p.x;
+            this.touchUI = inRect(p, RECIPE_PANEL_RECT) ? this.recipeActionAt(p) : 'recipeOutside';
+            if (inRect(p, RECIPE_RAIL)) this.recipeTouchX = p.x;
             return;
         }
 
@@ -2116,25 +2517,32 @@ export class GameController extends Component {
             if (inRect(p, this.nodeRect(P.bagClose))) { this.touchUI = 'bagClose'; return; }
             const bi = this.bagSlotAt(p);
             if (bi >= 0) {
-                if (s.bag[bi]) this.bdrag = { slot: bi, item: s.bag[bi], x: p.x, y: p.y, moved: false, overSlot: -1, overSell: false };
+                if (s.bag[bi]) {
+                    this.bdrag = { slot: bi, item: s.bag[bi], x: p.x, y: p.y, moved: false, overSlot: -1, overSell: false };
+                    this.renderBag();
+                }
                 return;
             }
-            if (p.y >= L.H - 330) return; // 面板其他区域不穿透
+            if (!inRect(p, this.nodeRect(P.bag))) this.touchUI = 'bagOutside';
+            return;
         }
+
+        const detail = this.unitDetailHit(p);
+        if (detail) { this.touchUI = detail; return; }
+        const quickHero = this.quickHeroButtons.find(button => button.node.active && inRect(p, this.nodeRect(button.node)));
+        if (quickHero) { this.touchUI = 'quickHero:' + quickHero.heroId; return; }
 
         // 格子操作按钮
         const ca = this.hits.ca;
         if (ca && this.hudRefs.caBox.active) {
             if (ca.merge && inRect(p, ca.merge)) { this.touchUI = 'merge'; return; }
             if (ca.sell && inRect(p, ca.sell)) { this.touchUI = 'sell'; return; }
-            for (const ch of ca.chips) if (inRect(p, ch.rect)) { this.touchUI = 'unequip:' + ch.k; return; }
-            if (inRect(p, ca.box)) return;
+            if (ca.box && inRect(p, ca.box)) return;
         }
 
         // HUD 按钮
         const refs = this.hudRefs;
         if (inRect(p, refs.pause)) { this.touchUI = 'pause'; return; }
-        if (inRect(p, refs.elite)) { this.touchUI = 'elite'; return; }
         if (inRect(p, refs.recipe)) { this.touchUI = 'recipe'; return; }
         if (inRect(p, refs.summon)) { this.touchUI = 'summon'; return; }
         if (inRect(p, refs.bag)) { this.touchUI = 'bag'; return; }
@@ -2145,8 +2553,10 @@ export class GameController extends Component {
         this.ptr = { x: p.x, y: p.y, cell: i, moved: false };
     }
     private touchUI: string | null = null;
+    private rewardTouchId: number | null = null;
 
     private onTouchMove(ev: EventTouch) {
+        if (this.levelRewardView) return;
         const p = this.stagePoint(ev);
         const s = this.state;
         if (this.bdrag) {
@@ -2185,6 +2595,7 @@ export class GameController extends Component {
         const p = this.stagePoint(ev);
         const s = this.state;
         const P = this.panels;
+        if (this.levelRewardView) { this.endLevelRewardTouch(ev.getID(), p); return; }
         if (this.guide.active) {
             const action = this.touchUI;
             this.touchUI = null;
@@ -2197,12 +2608,23 @@ export class GameController extends Component {
             if (action && this.homeActions.some(item => item.id === action && inRect(p, item.rect))) this.handleUI(action);
             return;
         }
-        if (this.recipePanel.active && !P.end.active && !P.pause.active && !P.buff.active) {
+        if (this.touchUI === 'openKillReward') {
+            this.touchUI = null;
+            if (this.rewardTouchId === ev.getID() && P.rewardButton.active && inRect(p, this.nodeRect(P.rewardButton))) {
+                R.openKillReward(s);
+                this.updateLevelReward();
+            }
+            this.rewardTouchId = null;
+            return;
+        }
+        if (this.recipePanel.active && !P.end.active && !P.pause.active) {
             const action = this.touchUI;
             const swipeStart = this.recipeTouchX;
             this.touchUI = null;
             this.recipeTouchX = null;
-            if (swipeStart !== null && Math.abs(p.x - swipeStart) > 36) {
+            if (action === 'recipeOutside' && !inRect(p, RECIPE_PANEL_RECT)) {
+                this.handleRecipeAction('close');
+            } else if (swipeStart !== null && Math.abs(p.x - swipeStart) > 36) {
                 this.handleRecipeAction(p.x < swipeStart ? 'next' : 'previous');
             } else if (action && action === this.recipeActionAt(p)) {
                 this.handleRecipeAction(action);
@@ -2249,7 +2671,7 @@ export class GameController extends Component {
                 const cell = this.cellAt(p);
                 if (cell >= 0) {
                     const res = R.equipFromBag(s, d.slot, cell);
-                    if (res.ok) { this.toast('装备成功'); this.bagSel = null; }
+                    if (res.ok) { this.toast(res.merged ? '已合成并装备成品' : '装备成功'); this.bagSel = null; }
                 }
             }
             this.renderBag();
@@ -2257,6 +2679,28 @@ export class GameController extends Component {
         }
         if (this.touchUI) {
             const a = this.touchUI; this.touchUI = null;
+            if (a.startsWith('quickHero:')) {
+                const heroId = a.slice('quickHero:'.length);
+                const button = this.quickHeroButtons.find(entry => entry.node.active && entry.heroId === heroId);
+                if (button && inRect(p, this.nodeRect(button.node))) this.craftBattleHero(heroId);
+                return;
+            }
+            if (a.startsWith('unitAbility:')) {
+                if (a === this.unitDetailHit(p) && a !== 'unitAbility:panel') {
+                    const index = Number(a.slice('unitAbility:'.length));
+                    this.inspectedAbility = Number.isNaN(index) || this.inspectedAbility === index ? null : index;
+                    this.updateUnitDetails();
+                }
+                return;
+            }
+            if (a === 'merge' || a === 'sell') {
+                const hit = this.hits.ca?.[a];
+                if (!hit || !inRect(p, hit)) return;
+            }
+            if (a === 'bagOutside') {
+                if (!inRect(p, this.nodeRect(P.bag))) this.handleUI('bagClose');
+                return;
+            }
             this.handleUI(a);
             return;
         }
@@ -2274,9 +2718,11 @@ export class GameController extends Component {
         }
         this.ptr = null;
         this.updateCellActions();
+        this.updateUnitDetails();
     }
 
     private onTouchCancel(ev: EventTouch) {
+        if (this.levelRewardView) { this.endLevelRewardTouch(ev.getID()); return; }
         this.view.dragFrom = null; this.view.dropTarget = null; this.view.dragPos = null; this.ptr = null;
         if (this.bdrag) {
             this.bdrag = null;
@@ -2314,19 +2760,13 @@ export class GameController extends Component {
         if (a === 'again') { this.newGame(); return; }
         if (a === 'resume') { this.paused = false; P.pause.active = false; return; }
         if (a === 'restart') { this.finishIfNeeded(); this.newGame(); return; }
-        if (a.startsWith('buff:')) {
-            const id = a.slice(5);
-            if (s.status === 'levelbuff') R.chooseLevelBuff(s, id);
-            else R.chooseBuff(s, id);
-            P.buff.active = false;
-            return;
-        }
         if (a === 'bagClose') { P.bag.active = false; this.bagOpen = false; return; }
         if (a === 'merge') {
             if (s.selected == null) return;
             const res = R.mergeCell(s, s.selected);
             if (res.ok) this.toast('合成出 ' + R.MINION[res.id].name);
             this.updateCellActions();
+            this.updateUnitDetails();
             return;
         }
         if (a === 'sell') {
@@ -2336,13 +2776,6 @@ export class GameController extends Component {
             this.updateCellActions();
             return;
         }
-        if (a.startsWith('unequip:')) {
-            const k = Number(a.slice(8));
-            if (s.selected == null) return;
-            R.unequip(s, s.selected, k);
-            this.updateCellActions(); this.renderBag();
-            return;
-        }
         if (a === 'pause') {
             if (!this.started || this.ended) return;
             this.paused = true;
@@ -2350,17 +2783,12 @@ export class GameController extends Component {
             P.pause.active = true;
             return;
         }
-        if (a === 'elite') {
-            if (!this.started || this.paused) return;
-            R.callElite(s);
-            return;
-        }
         if (a === 'recipe') {
             if (!this.started) return;
             s.selected = null;
             this.recipePanel.active = true;
             this.updateCellActions();
-            this.recipeSig = '';
+            this.recipeSelection[this.recipeTab] = null;
             this.renderRecipes();
             return;
         }
@@ -2405,11 +2833,8 @@ export class GameController extends Component {
         this.drawUnits();
         this.drawMonsters();
         this.drawEffects();
-        this.updateHud();
-        if (this.recipePanel.active && this.recipeTab === 'heroes') {
-            const sig = JSON.stringify(R.countMinions(s)) + s.status;
-            if (sig !== this.recipeSig) { this.recipeSig = sig; this.renderRecipes(); }
-        }
+        this.updateHud(dt);
+        if (this.recipePanel.active && this.recipeStateSignature() !== this.recipeSig) this.renderRecipes();
         if (this.panels.bag.active && !this.bdrag) {
             const sig = s.bag.map((b: any) => (b ? b.uid : 0)).join(',') + '|' + this.bagSel;
             if (sig !== this.bagSig) { this.bagSig = sig; this.renderBag(); }

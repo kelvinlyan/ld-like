@@ -36,7 +36,7 @@ exports.EQUIPMENT_RECIPES = [
     { name: '疾行战旗', materials: [4, 5], effect: '自身横向相邻单位的基础攻速加成 +10%。' },
     { name: '磐石双盾', materials: [5, 5], effect: '免疫控制，每波最多触发 1 次。' },
 ];
-// Current battle equipment uses these artwork entries and keeps its existing effects.
+// Stable material IDs used by combat, inventory data and artwork.
 const battleMaterialIndex = {
     e_stone: 0, e_feather: 1, e_bow: 2, e_scope: 3, e_energy: 4, e_bounty: 5,
 };

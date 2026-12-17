@@ -41,7 +41,7 @@ export const EQUIPMENT_RECIPES: readonly EquipmentRecipe[] = [
     { name: '磐石双盾', materials: [5, 5], effect: '免疫控制，每波最多触发 1 次。' },
 ];
 
-// Current battle equipment uses these artwork entries and keeps its existing effects.
+// Stable material IDs used by combat, inventory data and artwork.
 const battleMaterialIndex: Readonly<Partial<Record<string, number>>> = {
     e_stone: 0, e_feather: 1, e_bow: 2, e_scope: 3, e_energy: 4, e_bounty: 5,
 };
