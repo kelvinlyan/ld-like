@@ -29,8 +29,19 @@ function Y(y: number): number { return L.H / 2 - y; }
 
 const QUALITY_COLOR: Record<string, string> = { white: '#f2efe6', green: '#8bd68a', blue: '#4fb3ff', purple: '#b46cff', orange: '#ffad58' };
 const UNIT_IDS: string[] = C.minions.map(def => def.id);
+const MONSTER_ART: Partial<Record<string, string>> = {
+    normal: 'm_ghoul', fast: 'm_spider', tank: 'm_gargoyle', silencer: 'm_banshee', elite: 'm_abomination',
+};
 const TOP_QUALITY = C.qualities[C.qualities.length - 1];
-const MINION_SCALE = 0.9;
+const MINION_SCALE: Record<string, number> = { white: 0.76, green: 0.9, blue: 1.04, purple: 1.18 };
+// 按角色轮廓微调战场尺寸，便于三只同格时辨认。
+const MINION_ART_SCALE: Partial<Record<string, number>> = {
+    w_fire: 1.16,    // 女巫
+    b_hammer: 1.09,  // 狼骑士
+    p_frost: 0.9025, // 精灵龙
+    o_mount: 0.90,   // 牛头人
+    o_star: 0.8455,  // 狮鹫
+};
 
 interface MinionMotion {
     lift: number;
@@ -199,6 +210,9 @@ export class GameController extends Component {
     private boardG: Graphics = null!;
     private shadowG: Graphics = null!;
     private monsterG: Graphics = null!;
+    private monsterSpriteLayer: Node = null!;
+    private monsterOverlayG: Graphics = null!;
+    private monsterPool: Pool<UnitSprite> = { items: [], used: 0 };
     private fxG: Graphics = null!;
     private unitLayer: Node = null!;
     private monsterLabelLayer: Node = null!;
@@ -284,8 +298,9 @@ export class GameController extends Component {
 
     // ---------- 角色与配方图片 ----------
     private loadArt() {
-        let left = UNIT_IDS.length;
-        UNIT_IDS.forEach((id) => {
+        const artIds = new Set([...UNIT_IDS, ...C.heroes.map(hero => hero.art), ...Object.values(MONSTER_ART)]);
+        let left = artIds.size;
+        artIds.forEach((id) => {
             resources.load('units/' + id + '/spriteFrame', SpriteFrame, (err, sf) => {
                 if (err || !sf) { this.artFailed.push(id); console.error('[肉鸽塔防] 角色图片加载失败：' + id, err); }
                 else {
@@ -357,6 +372,8 @@ export class GameController extends Component {
         this.unitLayer = mkNode('Units', this.stage);
         const monsters = mkNode('Monsters', this.stage);
         this.monsterG = monsters.addComponent(Graphics);
+        this.monsterSpriteLayer = mkNode('MonsterSprites', this.stage);
+        this.monsterOverlayG = mkNode('MonsterOverlay', this.stage).addComponent(Graphics);
         this.monsterLabelLayer = mkNode('MonsterLabels', this.stage);
         const fx = mkNode('Effects', this.stage);
         this.fxG = fx.addComponent(Graphics);
@@ -1326,10 +1343,10 @@ export class GameController extends Component {
     }
 
     // 把图片按比例放进 maxW × maxH 的框内，底部对齐 footY，水平居中于 x（与 render.js 的 drawUnitImage 一致）
-    private putUnitImage(pool: Pool<UnitSprite>, id: string, x: number, footY: number, maxW: number, maxH: number, alpha = 255): UnitSprite | null {
+    private putUnitImage(pool: Pool<UnitSprite>, id: string, x: number, footY: number, maxW: number, maxH: number, alpha = 255, parent = this.unitLayer): UnitSprite | null {
         const sf = this.frames[id];
         if (!sf) return null; // 图片尚未加载或加载失败：不绘制，也不退回旧的程序绘制圆球
-        const u = this.takeUnit(pool, this.unitLayer);
+        const u = this.takeUnit(pool, parent);
         if (u.id !== id) { u.sprite.spriteFrame = sf; u.id = id; }
         const ow = sf.originalSize.width || sf.rect.width, oh = sf.originalSize.height || sf.rect.height;
         const k = Math.min(maxW / ow, maxH / oh);
@@ -1481,7 +1498,7 @@ export class GameController extends Component {
                 const order = n === 3 ? [2, 0, 1] : n === 2 ? [0, 1] : [0];
                 for (const k of order) {
                     const pos = R.unitPos({ cell: i, n, k });
-                    this.drawMinion(c.id, pos.x, pos.y + 2, MINION_SCALE, alpha, p, c.units[k]);
+                    this.drawMinion(c.id, pos.x, pos.y + 2, alpha, p, c.units[k]);
                 }
                 if (n === 3) {
                     // 满 3 个的提示
@@ -1499,14 +1516,18 @@ export class GameController extends Component {
         if (view.dragFrom != null && view.dragPos && s.cells[view.dragFrom]) {
             const c = s.cells[view.dragFrom];
             if (c.kind === 'hero') this.drawHero(c, view.dragPos.x, view.dragPos.y, 1.05, 217, p, true);
-            else this.drawMinion(c.id, view.dragPos.x, view.dragPos.y, MINION_SCALE, 217, p);
+            else this.drawMinion(c.id, view.dragPos.x, view.dragPos.y, 217, p);
         }
         // 保证文字在图片之上
         for (const pool of [this.badgeLabels, this.silenceLabels]) for (const lb of pool.items) if (lb.node.active) lb.node.setSiblingIndex(this.unitLayer.children.length - 1);
     }
 
-    private drawMinion(id: string, x: number, y: number, size: number, alpha: number, p: Pen, unit?: MinionUnit) {
-        const motion = MINION_MOTION[R.MINION[id].kind];
+    private drawMinion(id: string, x: number, y: number, alpha: number, p: Pen, unit?: MinionUnit) {
+        const def = R.MINION[id];
+        const size = MINION_SCALE[def.quality];
+        const rosterScale = id === 'w_fire' || id === 'b_hammer' ? 1 : 0.9;
+        const artSize = size * (MINION_ART_SCALE[id] ?? 1) * rosterScale;
+        const motion = MINION_MOTION[def.kind];
         const pose = unit?.attackPose;
         const facing = pose?.facing ?? -1;
         const phase = unit ? this.state.time * 4.2 + unit.uid * 2.399 : 0;
@@ -1520,8 +1541,8 @@ export class GameController extends Component {
         const step = facing * motion.step * release;
         const squash = motion.breath * wave + 0.09 * (release - followThrough);
         const bodyX = x + step * size;
-        p.ellipseFill(bodyX, y + 15 * size, (14 - lift * 0.5) * size, 4.5 * size, rgba(0, 0, 0, (0.22 - lift * 0.018) * alpha / 255));
-        const image = this.putUnitImage(this.unitPool, id, bodyX, y + (16 - lift) * size, 40 * size, 40 * size, alpha);
+        p.ellipseFill(bodyX, y + 15 * size, (14 - lift * 0.5) * artSize, 4.5 * artSize, rgba(0, 0, 0, (0.22 - lift * 0.018) * alpha / 255));
+        const image = this.putUnitImage(this.unitPool, id, bodyX, y + (16 - lift) * size, 40 * artSize, 40 * artSize, alpha);
         if (image) {
             image.node.setScale(-facing * (1 + squash * 0.6), 1 - squash, 1);
             image.node.angle = -facing * (motion.sway * wave + motion.tilt * (release - 0.4 * followThrough));
@@ -1576,24 +1597,47 @@ export class GameController extends Component {
         const s = this.state;
         const g = this.monsterG;
         g.clear();
+        this.monsterOverlayG.clear();
+        this.resetPool(this.monsterPool);
         this.resetPool(this.monsterLabels);
         const p = new Pen(g);
+        const overlay = new Pen(this.monsterOverlayG);
         const ms = s.monsters.slice().sort((a: any, b: any) => a.y - b.y);
-        for (const m of ms) this.drawMonster(m, p);
+        for (const m of ms) this.drawMonster(m, p, overlay);
     }
 
-    private drawMonster(m: any, p: Pen) {
-        const g = p.g;
+    private drawMonster(m: any, p: Pen, overlay: Pen) {
         const x = m.x, y = m.y;
         let scale = 1;
         if (m.type === 'boss') scale = 1.8;
         else if (m.type === 'elite') scale = 1.45;
         else if (m.type === 'tank') scale = 1.2;
         else if (m.type === 'fast') scale = 0.85;
+        const footY = y + 16 * scale;
+        const art = MONSTER_ART[m.type];
+        p.ellipseFill(x, footY, 16 * scale, 5 * scale, rgba(0, 0, 0, 0.25));
+        const sprite = art && this.putUnitImage(this.monsterPool, art, x, footY, 38 * scale, 38 * scale, 255, this.monsterSpriteLayer);
+        if (!sprite) this.drawMonsterBody(m, p, scale);
+        const top = sprite ? footY - ui(sprite.node).height : y - 20 * scale;
+        if (m.hit > 0) overlay.ellipseFill(x, y, 16 * scale, 15 * scale, rgba(255, 255, 255, 0.3));
+
+        const w = m.type === 'boss' ? 70 : m.type === 'elite' ? 46 : 30;
+        const yy = y - (m.type === 'boss' ? 62 : m.type === 'elite' ? 46 : 24 * scale) - 4;
+        overlay.rrFill(x - w / 2, yy, w, 5, 2, rgba(0, 0, 0, 0.55));
+        const hw = Math.max(0, w * m.hp / m.maxHp);
+        if (hw > 0.5) overlay.rrFill(x - w / 2, yy, hw, 5, Math.min(2, hw / 2), hex(m.type === 'boss' ? '#ff4d6d' : m.type === 'elite' ? '#ffb347' : '#7CFC6A'));
+        if (m.type === 'silencer') this.mlabel('默', x, Math.min(y - 20 * scale, top - 1), Math.round(10 * scale), '#f3e8ff', 1, false);
+        if (m.slowT > 0) this.mlabel('❄', x + w / 2 + 7, yy + 1, 11, '#bff3ff', 1, false);
+        if (m.stunUntil > this.state.time) this.mlabel('晕', x - w / 2 - 7, yy + 1, 11, '#ffd888', 1, false);
+        if (m.type === 'boss' || m.type === 'elite') this.mlabel(m.type === 'boss' ? m.name : '精英野怪', x, yy - 10, 13, '#ffffff');
+    }
+
+    private drawMonsterBody(m: any, p: Pen, scale: number) {
+        const g = p.g;
+        const { x, y } = m;
         // 局部坐标：相对怪物中心，浏览器方向
         const px = (lx: number) => X(x + lx * scale);
         const py = (ly: number) => Y(y + ly * scale);
-        p.ellipseFill(x, y + 16 * scale, 16 * scale, 5 * scale, rgba(0, 0, 0, 0.25));
         let body = '#7ed957', dark = '#2f7a2a';
         if (m.type === 'fast') { body = '#f2e35a'; dark = '#9a8a10'; }
         if (m.type === 'tank') { body = '#9aa3ad'; dark = '#4d555e'; }
@@ -1641,21 +1685,6 @@ export class GameController extends Component {
         g.moveTo(px(11), py(-8)); g.lineTo(px(3), py(-5.5));
         g.moveTo(px(-4), py(7)); g.lineTo(px(4), py(7));
         g.stroke();
-        if (m.hit > 0) p.ellipseFill(x, y, 16 * scale, 15 * scale, rgba(255, 255, 255, 0.3));
-        if (m.type === 'silencer') this.mlabel('默', x, y - 20 * scale, Math.round(10 * scale), '#f3e8ff', 1, false);
-
-        // 血条
-        const w = m.type === 'boss' ? 70 : m.type === 'elite' ? 46 : 30;
-        const yy = y - (m.type === 'boss' ? 62 : m.type === 'elite' ? 46 : 24 * scale) - 4;
-        p.rrFill(x - w / 2, yy, w, 5, 2, rgba(0, 0, 0, 0.55));
-        const hw = Math.max(0, w * m.hp / m.maxHp);
-        if (hw > 0.5) p.rrFill(x - w / 2, yy, hw, 5, Math.min(2, hw / 2), hex(m.type === 'boss' ? '#ff4d6d' : m.type === 'elite' ? '#ffb347' : '#7CFC6A'));
-        if (m.slowT > 0) this.mlabel('❄', x + w / 2 + 7, yy + 1, 11, '#bff3ff', 1, false);
-        if (m.stunUntil > this.state.time) this.mlabel('晕', x - w / 2 - 7, yy + 1, 11, '#ffd888', 1, false);
-        if (m.type === 'boss' || m.type === 'elite') {
-            const label = m.type === 'boss' ? m.name : '精英野怪';
-            this.mlabel(label, x, yy - 10, 13, '#ffffff');
-        }
     }
 
     // ---------- 弹道、特效、伤害数字 ----------
@@ -2413,6 +2442,10 @@ export class GameController extends Component {
             minionLevel: R.heroLevelFromPoints(this.meta.points),
             minionLevels: this.meta.minionLevels,
         });
+        // 测试阵容：每种小兵免费摆满一格。
+        for (const id of UNIT_IDS) {
+            for (let count = 0; count < C.rules.maxStack; count++) R.placeMinion(this.state, id);
+        }
         this.ended = false; this.paused = false;
         this.rewardFlightAge = 1;
         this.rewardButtonAge = 0;
