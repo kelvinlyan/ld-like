@@ -31,6 +31,7 @@ function mulberry32(seed) {
 
 function createGame(opts) {
   opts = opts || {};
+  const relics = { ...(opts.relicBonuses || {}) };
   const seed = opts.seed != null ? opts.seed : Math.floor(Math.random() * 1e9);
   const s = {
     seed,
@@ -38,9 +39,11 @@ function createGame(opts) {
     time: 0,
     status: 'playing', // playing | buff | victory | defeat
     defeatReason: '',
-    gold: CONFIG.economy.startGold,
+    gold: CONFIG.economy.startGold + (relics.startGold || 0),
+    relics,
     metaPopBonus: Math.max(0, Math.min(CONFIG.meta.maxBonus, opts.metaPopBonus || 0)),
     heroLevel: Math.max(1, Math.min(CONFIG.heroGrowth.maxLevel, Math.floor(opts.heroLevel ?? CONFIG.meta.startingUnitLevel))),
+    heroLevels: opts.heroLevels || {},
     minionLevels: opts.minionLevels || {},
     minionLevel: Math.max(1, Math.min(15, Math.floor(opts.minionLevel ?? CONFIG.meta.startingUnitLevel))),
     tiles: new Array(CELLS).fill(null),
@@ -95,8 +98,9 @@ function population(s) {
   return n;
 }
 function popCap(s) {
-  return CONFIG.rules.basePopulation + s.metaPopBonus + 2 * (s.buffs.pop || 0);
+  return CONFIG.rules.basePopulation + s.metaPopBonus + 2 * (s.buffs.pop || 0) + (s.relics?.population || 0);
 }
+function monsterCap(s) { return CONFIG.waves.monsterCap + (s.relics?.monsterCap || 0); }
 function cellsAllOccupied(s) { return s.cells.every((c) => !!c); }
 function summonCost(s) {
   if (s.freeSummons > 0) return 0;
@@ -133,6 +137,9 @@ function rollQuality(s) {
   for (const stage of CONFIG.economy.summonRateStages) {
     if (!s.buffs.fixed_quality && s.wave >= stage.fromWave) rates = stage.rates;
   }
+  // An added rare chance is taken from the ordinary pool, preserving 100% total probability.
+  const rareBonus = Math.min(rates.white, s.relics?.rareRate || 0);
+  if (rareBonus) rates = { ...rates, white: rates.white - rareBonus, blue: rates.blue + rareBonus };
   let acc = 0;
   for (const q of CONFIG.qualities) {
     acc += rates[q];
@@ -361,6 +368,7 @@ function craftHero(s, heroId) {
     s.heroBuffUid = hero.uid;
     s.buffSource = 'hero';
     s.status = 'herobuff';
+    pushEvent(s, 'herostar', { heroId, stars: hero.stars });
     return { ok: true, cell: st.cell, stars: hero.stars, upgraded: true };
   }
   // 英雄出现在第一份材料原来的格子；若该格仍有剩余小兵，把剩余小兵挪到空格
@@ -382,8 +390,9 @@ function craftHero(s, heroId) {
   return { ok: true, cell: target };
 }
 
-function newHeroUnit(s, heroId) {
-  return { kind: 'hero', heroId, uid: uid(s), cd: 0, silence: 0, attacks: 0, equips: [], mana: 0, stars: 1, level: s.heroLevel };
+export function newHeroUnit(s, heroId) {
+  const level = Math.max(1, Math.min(CONFIG.heroGrowth.maxLevel, Math.floor(s.heroLevels?.[heroId] ?? s.heroLevel)));
+  return { kind: 'hero', heroId, uid: uid(s), cd: 0, silence: 0, attacks: 0, equips: [], mana: 0, stars: 1, level };
 }
 
 const RECIPE = {
@@ -495,6 +504,7 @@ function equipFromBag(s, slot, cellIdx) {
     const preview = previewEquipmentMerge(item, hero.equips[materialSlot]);
     if (!preview) return { ok: false };
     hero.equips[materialSlot] = makeFinishedEquip(s, recipeIndex(preview));
+    pushEvent(s, 'equipmerge', { cell: cellIdx });
   } else {
     if (hero.equips.length >= CONFIG.rules.heroEquipSlots + Number(hasCard(hero, 'hero_slot'))) {
       pushEvent(s, 'toast', { text: '该英雄的装备孔已满' });
@@ -516,7 +526,7 @@ function unequip() {
 function spawnScheduledElite(s, w) {
   if (!CONFIG.elite.dropWeights[w] || s.elite) return;
   const hp = normalHp(w) * CONFIG.elite.hpMul;
-  const m = spawnMonster(s, { type: 'elite', hp, speedMul: CONFIG.elite.speedMul, wave: w });
+  const m = spawnMonster(s, { type: 'elite', hp, speedMul: CONFIG.elite.speedMul, wave: w, physicalDefense: 10, magicDefense: 10 });
   s.elite = { uid: m.uid, timer: CONFIG.elite.killTime, total: CONFIG.elite.killTime };
   pushEvent(s, 'elite', { wave: w });
 }
@@ -575,6 +585,7 @@ function startWave(s, w) {
   const balance = s.gold;
   const interest = Math.min(50, Math.floor(balance * 0.05));
   gainGold(s, CONFIG.economy.waveGoldBase + CONFIG.economy.waveGoldPerWave * w + 15 * (s.buffs.wavegold || 0)
+    + (s.relics?.waveGold || 0)
     + (s.buffs.empty_gold || 0) * emptyCells(s).length * CV.emptyGold
     + (s.buffs.inventory_gold || 0) * bagCount(s) * CV.inventoryGold
     + (s.buffs.gold_interest || 0) * Math.min(CV.interestCap, Math.floor(balance * CV.interest)));
@@ -582,7 +593,10 @@ function startWave(s, w) {
     if (!entry.hero) continue;
     const unit = entry.unit;
     unit.teamHits = 0;
-    if (entry.def.kind === 'goldfang' && unlocked(unit, 12)) gainGold(s, interest);
+    if (entry.def.kind === 'goldfang' && unlocked(unit, 12) && interest > 0) {
+      gainGold(s, interest);
+      skillFx(s, 'coins', unitPos(entry), unitPos(entry), 0.65);
+    }
     if (hasCard(unit, 'hero_wave_ult')) unit.freeWaveCast = true;
     const mana = 10 * equipmentCount(unit, RECIPE.WAVE_MANA);
     if (mana) restoreHeroMana(s, entry, mana);
@@ -598,7 +612,7 @@ function startWave(s, w) {
   s.waveQueue = [];
   if (isBossWave(w)) {
     const b = CONFIG.bosses[w];
-    const m = spawnMonster(s, { type: 'boss', hp: b.hp, speedMul: b.speedMul, wave: w, name: b.name, silenceEvery: b.silenceEvery, silenceCount: b.silenceCount, silenceDuration: b.silenceDuration });
+    const m = spawnMonster(s, { type: 'boss', hp: b.hp, speedMul: b.speedMul, wave: w, name: b.name, silenceEvery: b.silenceEvery, silenceCount: b.silenceCount, silenceDuration: b.silenceDuration, physicalDefense: 10, magicDefense: 10 });
     s.boss = { wave: w, uid: m.uid, countdown: b.killTime, total: b.killTime, name: b.name };
     s.bossKilled = false;
     pushEvent(s, 'boss', { wave: w, name: b.name });
@@ -622,7 +636,7 @@ function spawnFromQueue(s, q) {
   const base = normalHp(q.wave);
   if (q.type === 'normal') spawnMonster(s, { type: 'normal', hp: base, wave: q.wave });
   else if (q.type === 'fast') spawnMonster(s, { type: 'fast', hp: base * W.fast.hpMul, speedMul: W.fast.speedMul, wave: q.wave });
-  else if (q.type === 'tank') spawnMonster(s, { type: 'tank', hp: base * W.tank.hpMul, speedMul: W.tank.speedMul, wave: q.wave });
+  else if (q.type === 'tank') spawnMonster(s, { type: 'tank', hp: base * W.tank.hpMul, speedMul: W.tank.speedMul, wave: q.wave, physicalDefense: 10, magicDefense: 5 });
   else if (q.type === 'silencer') spawnMonster(s, { type: 'silencer', hp: base * W.silencer.hpMul, speedMul: W.silencer.speedMul, wave: q.wave, silenceEvery: W.silencer.silenceEvery, silenceCount: W.silencer.silenceCount, silenceDuration: W.silencer.silenceDuration });
 }
 
@@ -695,6 +709,13 @@ function unitStats(s, entry) {
     range: 0.5 * (s.buffs.range || 0), boss: d.bossBonus || 0, effect: 0, bounty: 0,
   };
   const u = entry.unit;
+  const relics = s.relics || {};
+  modifiers.baseAtkBonus += relics.attack || 0;
+  modifiers.baseAspdBonus += relics.speed || 0;
+  modifiers.critChance = relics.critRate || 0;
+  modifiers.critDamage = relics.critDamage || 0;
+  modifiers.procChance = relics.proc || 0;
+  modifiers.boss += relics.bossDamage || 0;
   modifiers.baseAtkBonus += 0.1 * (Number(unlocked(u, 3)) + Number(unlocked(u, 15)));
   modifiers.baseAspdBonus += 0.1 * (Number(unlocked(u, 9)) + Number(unlocked(u, 15)));
   const tile = s.tiles[entry.cell];
@@ -758,9 +779,17 @@ function unitStats(s, entry) {
 
 function dealDamage(s, m, dmg, entry, st, type = entry?.def?.damageType, critChance = 0, context = 'skill') {
   if (!m.alive) return false;
+  const relics = s.relics || {};
   const armorBreak = minionAuras(s).armor + (m.armorBreakUntil > s.time ? m.armorBreak : 0);
-  const defense = type === 'physical' ? (m.physicalDefense || 0) - armorBreak : type === 'magic' ? m.magicDefense : 0;
+  const defenseFactor = 1 - Math.min(1, relics.defenseDown || 0);
+  const defense = type === 'physical' ? (m.physicalDefense || 0) * defenseFactor - armorBreak : type === 'magic' ? (m.magicDefense || 0) * defenseFactor : 0;
+  if (context === 'ultimate') dmg += relics.ultimateFlat || 0;
+  else if (context === 'basic') dmg *= 1 + (relics.basicDamage || 0);
+  else dmg *= 1 + (relics.skillDamage || 0);
   let d = dmg * 100 / (100 + Math.max(0, defense || 0));
+  if (type === 'physical') d *= 1 + (relics.physical || 0);
+  if (type === 'magic') d *= 1 + (relics.magic || 0);
+  if (m.stunUntil > s.time) d *= 1 + (relics.stunDamage || 0);
   d *= 1 + (st.damageBonus || 0);
   if (m.type === 'boss' || m.type === 'elite') d *= 1 + st.boss;
   if (m.type === 'boss') d *= 1 + 0.2 * (s.buffs.boss || 0);
@@ -773,7 +802,7 @@ function dealDamage(s, m, dmg, entry, st, type = entry?.def?.damageType, critCha
     d *= 1 + CV.focusStep * u.focusStacks;
   }
   if (u && hasCard(u, 'hero_heal_cut')) m.healReduction = Math.max(m.healReduction || 0, CV.healCut);
-  if (context === 'basic' || (context === 'ultimate' && equipmentCount(u, RECIPE.STAR_BOW))) critChance += st.critChance || 0;
+  if (context === 'basic' || context === 'skillBasic' || (context === 'ultimate' && equipmentCount(u, RECIPE.STAR_BOW))) critChance += st.critChance || 0;
   const didCrit = critChance > 0 && rnd(s) < Math.min(1, critChance);
   if (didCrit) {
     d *= 1 + (st.critDamage ?? 1);
@@ -786,13 +815,24 @@ function dealDamage(s, m, dmg, entry, st, type = entry?.def?.damageType, critCha
   if (context === 'ultimate' && u && hasCard(u, 'hero_ult_hit') && rnd(s) < CV.ultChance) d *= 1 + CV.ultDamage;
   m.hp -= d;
   m.hit = 0.12;
-  s.floats.push({ x: m.x, y: m.y - 18, text: String(Math.round(d)), t: 0.7, color: didCrit ? '#ffd34d' : '#ffffff' });
+  // 同一帧命中同一怪物的多段伤害合并显示，密集怪群上下错行，留出血条。
+  const floating = s.floats.find(f => f.victim === m.uid && f.at === s.time);
+  if (floating) {
+    floating.amount += d;
+    floating.text = String(Math.round(floating.amount));
+    if (didCrit) floating.color = '#ffd34d';
+  } else {
+    const height = m.type === 'boss' ? 87 : m.type === 'elite' ? 70 : 39 + (m.uid % 2) * 16;
+    s.floats.push({ x: m.x, y: m.y - height, text: String(Math.round(d)), t: 0.7, color: didCrit ? '#ffd34d' : '#ffffff',
+      amount: d, at: s.time, victim: m.uid });
+  }
   const bossFactor = m.type === 'boss' ? 0.5 : 1;
   const fraction = m.hp / m.maxHp;
   const executeCard = u && hasCard(u, 'hero_execute') && fraction < CV.execute * bossFactor;
   const executeSkill = entry?.def?.kind === 'bloodblade' && unlocked(u, 12)
     && fraction < star(u) * 0.02 * bossFactor;
   if (m.hp <= 0 || executeCard || (executeSkill && rnd(s) < Math.min(1, 0.3 + (st.procChance || 0)))) {
+    if (m.hp > 0) skillFx(s, 'execute', m, m, 0.44);
     m.hp = 0;
     killMonster(s, m, entry, st);
   }
@@ -803,6 +843,7 @@ function killMonster(s, m, entry, st) {
   if (!m.alive) return;
   m.alive = false;
   s.stats.kills++;
+  if (s.relics?.killGold) gainGold(s, s.relics.killGold);
   if (m.type === 'boss') {
     gainGold(s, CONFIG.economy.bossKillGold);
     onBossKilled(s, m);
@@ -818,8 +859,14 @@ function killMonster(s, m, entry, st) {
   if (entry && entry.hero && st && st.bounty) s.gold += Math.round(st.bounty);
   if (entry?.hero) {
     const u = entry.unit;
-    if (entry.def.kind === 'bloodblade') u.bloodStacks = Math.min(100, (u.bloodStacks || 0) + 1);
-    if (entry.def.kind === 'goldfang' && rnd(s) < 0.1 * star(u) + (st.procChance || 0)) gainGold(s, 1);
+    if (entry.def.kind === 'bloodblade' && (u.bloodStacks || 0) < 100) {
+      u.bloodStacks = (u.bloodStacks || 0) + 1;
+      skillFx(s, 'blood', m, unitPos(entry), 0.42);
+    }
+    if (entry.def.kind === 'goldfang' && rnd(s) < 0.1 * star(u) + (st.procChance || 0)) {
+      gainGold(s, 1);
+      skillFx(s, 'coins', m, m, 0.65);
+    }
     if (hasCard(u, 'hero_gold') && rnd(s) < 0.2) gainGold(s, 1);
     if (hasCard(u, 'hero_kill_speed')) u.killSpeed = Math.min(CV.killSpeedCap, (u.killSpeed || 0) + CV.killSpeed);
     if (hasCard(u, 'hero_kill_rush') && (u.rushReadyAt || 0) <= s.time) {
@@ -845,6 +892,7 @@ function onBossKilled(s, m) {
     return;
   }
   // 第 10、20 波：三选一 buff，选择后进入下一波
+  pushEvent(s, 'waveclear', { wave: w });
   s.buffChoices = drawTierCards(s, eligibleLevelCards(s, [], true));
   s.levelRewardRefreshes = 1;
   s.buffSource = 'boss';
@@ -1010,6 +1058,7 @@ function checkVictory(s) {
       s.status = 'victory';
       s.pendingKillRewards = 0; // 结算时清空待领次数
       s.buffChoices = [];
+      pushEvent(s, 'waveclear', { wave: s.wave });
       pushEvent(s, 'victory', {});
     }
   }
@@ -1055,6 +1104,18 @@ function minionAuras(s) {
   return { armor, slow, speed };
 }
 
+// 只记录这次结算的坐标快照。死亡、换位和后续攻击不会改写已发出的特效。
+function skillFx(s, key, from, to, dur, radius = 0, delay = 0) {
+  const effect = {
+    kind: 'skill', key, x0: from.x, y0: from.y, x: to.x, y: to.y, dur, t: dur + delay,
+    radius: radius * LAYOUT.cell, points: [],
+  };
+  // 出手前的等待与动作使用同一时钟，避免创建特效的这一帧提前扣掉 dt。
+  if (delay > 0) effect.endAt = s.time + delay + dur;
+  s.effects.push(effect);
+  return effect;
+}
+
 function chainedHit(s, target, radius, count, hit, includeFirst = false) {
   const seen = new Set([target]);
   let origin = target;
@@ -1063,38 +1124,66 @@ function chainedHit(s, target, radius, count, hit, includeFirst = false) {
     const next = nearbyEnemies(s, origin, radius, Infinity).find(m => !seen.has(m));
     if (!next) break;
     seen.add(next);
-    s.effects.push({ kind: 'chain', x: origin.x, y: origin.y, x2: next.x, y2: next.y, t: 0.2 });
+    skillFx(s, 'arc', origin, next, 0.26, 0, 0.09 + (seen.size - 2) * 0.065);
     hit(next);
     origin = next;
   }
 }
 
-function minionAttack(s, entry, st, target) {
+function minionAttack(s, entry, st, target, shot) {
   const u = entry.unit, id = entry.def.id;
   const lv6 = unlocked(u, 6), lv12 = unlocked(u, 12);
   const center = cellCenter(entry.cell);
+  const proc = (key, dur, radius = 0, delay = 0.08, to = target) => {
+    u.attackPose.power = true;
+    return skillFx(s, key, unitPos(entry), to, dur, radius, delay);
+  };
   const hit = (enemy, pct) => dealDamage(s, enemy, st.atk * pct, entry, st);
+  const roll = chance => rnd(s) < Math.min(1, chance + (st.procChance || 0));
   const wasSlowed = target.slowT > 0;
   let primary = 1;
-  const ice = id === 'b_ice' && rnd(s) < 0.12;
-  const hammer = id === 'b_hammer' && rnd(s) < (lv12 ? 0.20 : 0.12);
+  const ice = id === 'b_ice' && roll(0.12);
+  const hammer = id === 'b_hammer' && roll(lv12 ? 0.20 : 0.12);
   const pierce = id === 'p_cross' && u.attacks % (lv6 ? 3 : 4) === 0;
   if (ice) primary = 1.5;
   if (hammer) primary = 3;
   if (pierce) primary = lv12 ? 2.25 : 1.5;
-  if (id === 'o_mount' && lv6 && rnd(s) < 0.1) {
+  if (id === 'o_mount' && lv6 && roll(0.1)) {
     target.armorBreak = 20;
     target.armorBreakUntil = s.time + 3;
+    proc('shatter', 0.48);
   }
-  hit(target, primary);
-  if (ice && target.alive) applySlow(target, { pct: 0.30, duration: 1 }, 0);
-  if (id === 'b_ice' && lv6 && wasSlowed) hit(target, lv12 ? 0.75 : 0.5);
-  if (hammer) stunEnemy(s, target, lv6 ? 0.75 : 0.5);
-  if (id === 'w_axe' && lv6 && rnd(s) < 0.05) gainGold(s, lv12 ? 10 : 5);
-  if (id === 'w_bow' && lv6 && target.alive && rnd(s) < (lv12 ? 0.5 : 0.2)) hit(target, 0.5);
-  if (id === 'w_fire' && lv6) for (const enemy of nearbyEnemies(s, target, lv12 ? 0.75 : 0.5, 2, target)) hit(enemy, 0.8);
-  if (id === 'b_thunder') chainedHit(s, target, 1, lv12 ? 2 : 1, enemy => hit(enemy, lv6 ? 0.75 : 0.5));
-  if (id === 'p_blast' && rnd(s) < 0.1) {
+  dealDamage(s,target,st.atk*primary,entry,st,entry.def.damageType,0,ice||hammer||pierce?'skillBasic':'basic');
+  if (ice) {
+    proc('iceShot', 0.42, 0, 0);
+    if (target.alive) applySlow(target, { pct: 0.30, duration: 1 }, 0);
+  }
+  if (id === 'b_ice' && lv6 && wasSlowed && target.alive) {
+    proc('iceBreak', 0.35, 0, 0.21);
+    hit(target, lv12 ? 0.75 : 0.5);
+  }
+  if (hammer) {
+    proc('hammer', 0.4);
+    stunEnemy(s, target, lv6 ? 0.75 : 0.5);
+  }
+  if (id === 'w_axe' && lv6 && roll(0.05)) {
+    gainGold(s, lv12 ? 10 : 5);
+    proc('coins', 0.65);
+  }
+  if (id === 'w_bow' && lv6 && target.alive && roll(lv12 ? 0.5 : 0.2)) {
+    shot.volley = true;
+    u.attackPose.power = true;
+    hit(target, 0.5);
+  }
+  if (id === 'w_fire' && lv6) {
+    const radius = lv12 ? 0.75 : 0.5;
+    proc('sonic', 0.34, radius, 0.18);
+    for (const enemy of nearbyEnemies(s, target, radius, 2, target)) hit(enemy, 0.8);
+  }
+  if (id === 'b_thunder') chainedHit(s, target, 1, lv12 ? 2 : 1, enemy => { u.attackPose.power = true; hit(enemy, lv6 ? 0.75 : 0.5); });
+  if (id === 'p_blast' && roll(0.1)) {
+    proc('blast', 0.38, 0.75);
+    if (lv6) proc('blast', 0.38, 0.75, 0.25).second = true;
     for (const enemy of nearbyEnemies(s, target, 0.75, 4)) hit(enemy, 2);
     if (lv6) for (const enemy of nearbyEnemies(s, target, 0.75, 4)) hit(enemy, 1);
   }
@@ -1106,48 +1195,86 @@ function minionAttack(s, entry, st, target) {
         const x = enemy.x - center.x, y = enemy.y - center.y;
         return (dx * x + dy * y) / distance > distance && Math.abs(dx * y - dy * x) / distance <= LAYOUT.cell * 0.25;
       });
-      for (const enemy of linedUp.slice(0, 2)) hit(enemy, primary);
+      const pierced = linedUp.slice(0, 2);
+      const reach = Math.max(distance, ...pierced.map(m => Math.hypot(m.x - center.x, m.y - center.y))) + 14;
+      proc('pierce', 0.34, 0, 0.03, { x: center.x + dx * reach / distance, y: center.y + dy * reach / distance });
+      shot.piercing = true;
+      for (const enemy of pierced) hit(enemy, primary);
     }
   }
   if (id === 'o_wind') {
-    if (rnd(s) < 0.30) for (const enemy of nearbyEnemies(s, center, st.range, lv12 ? 4 : 3, target)) hit(enemy, 0.60);
-    if (lv6 && rnd(s) < 0.10) u.rageUntil = s.time + 3;
+    if (roll(0.30)) {
+      const extra = nearbyEnemies(s, center, st.range, lv12 ? 4 : 3, target);
+      for (const [i, enemy] of extra.entries()) {
+        proc('splitShell', 0.48, 0, 0.025 * i, enemy).bend = i % 2 ? 1 : -1;
+        hit(enemy, 0.60);
+      }
+    }
+    if (lv6 && roll(0.10)) {
+      u.rageUntil = s.time + 3;
+      proc('rage', 0.5, 0, 0, unitPos(entry));
+    }
   }
-  if (id === 'o_mount' && rnd(s) < 0.10) {
+  if (id === 'o_mount' && roll(0.10)) {
+    proc('quake', 0.58, 1, 0.14);
     for (const enemy of nearbyEnemies(s, target, 1, 4)) {
       hit(enemy, 3.5);
       stunEnemy(s, enemy, lv12 ? 1.5 : 1);
     }
   }
-  if ((id === 'p_frost' || id === 'o_star') && rnd(s) < 0.10) {
+  if ((id === 'p_frost' || id === 'o_star') && roll(0.10)) {
     const wind = id === 'p_frost';
     const kind = wind ? 'minionWind' : 'minionStars';
     const existing = s.heroEffects.find(effect => effect.kind === kind && effect.entry.unit === u);
     const field = existing || { kind, nextAt: s.time };
     Object.assign(field, {
-      x: target.x, y: target.y, entry, stats: st,
+      x: target.x, y: target.y, entry, stats: st, startedAt: s.time,
       radius: wind ? 0.75 : 1, ticks: wind && lv6 ? 4 : 3,
       pct: wind ? 0.7 : lv12 ? 3.3 : 2.2,
     });
+    u.attackPose.power = true;
     if (!existing && tickHeroEffect(s, field)) s.heroEffects.push(field);
   }
+}
+
+// 英雄八帧普攻的总时长、出手帧（从 0 开始）和远程弹道起点相对格子中心的偏移。
+const HERO_ATTACK_TIMING = {
+  bloodblade: [0.44, 3], berserker: [0.35, 3], thunder: [0.41, 3], nightmare: [0.38, 3],
+  frostsong: [0.45, 3, 21, -7], fireling: [0.32, 3, 20, -2],
+  wardrum: [0.44, 3, 20, -6], goldfang: [0.42, 3, 15, -16],
+  hawkeye: [0.40, 4, 17, -13], shadowbow: [0.36, 3, 22, -8],
+  starprayer: [0.48, 3, 19, -12], void: [0.50, 4, 18, -6],
+};
+
+function attackPose(s, entry, st, target) {
+  const center = unitPos(entry);
+  const facing = Math.sign(target.x - center.x) || entry.unit.attackPose?.facing || 1;
+  if (!entry.hero) return { at: s.time, facing, interval: st.interval, origin: { x: center.x, y: center.y - 10 } };
+  const [seconds, frame, dx = 0, dy = 0] = HERO_ATTACK_TIMING[entry.def.kind];
+  const duration = Math.min(seconds, st.interval * 0.85);
+  return { at: s.time, facing, duration, release: duration * frame / 8,
+    origin: { x: center.x + facing * dx, y: center.y + dy } };
 }
 
 function attack(s, entry, st, target) {
   const d = entry.def;
   const u = entry.unit;
-  const from = unitPos(entry);
-  if (!entry.hero) {
-    const facing = Math.sign(target.x - from.x) || entry.unit.attackPose?.facing || -1;
-    entry.unit.attackPose = { at: s.time, facing, interval: st.interval };
+  u.attackPose = attackPose(s, entry, st, target);
+  const from = u.attackPose.origin;
+  const shot = {
+    x: from.x, y: from.y, tx: target.uid, tx2: target.x, ty2: target.y, t: 0,
+    dur: d.kind === 'bow' ? Math.min(0.42, st.interval * 0.8) : 0.28,
+    melee: d.range < 2, color: projectileColor(d), x0: from.x, y0: from.y, kind: d.kind,
+  };
+  if (entry.hero) {
+    shot.startAt = s.time + (shot.melee ? 0 : u.attackPose.release);
+    shot.t = s.time - shot.startAt;
+    shot.dur = shot.melee ? u.attackPose.release : 0.18;
   }
-  s.projectiles.push({
-    x: from.x, y: from.y - 10, tx: target.uid, tx2: target.x, ty2: target.y, t: 0, dur: 0.18,
-    color: projectileColor(d), x0: from.x, y0: from.y - 10, kind: entry.hero ? null : d.kind,
-  });
+  s.projectiles.push(shot);
   u.attacks = (u.attacks || 0) + 1;
   if (entry.hero) heroAttack(s, entry, st, target);
-  else minionAttack(s, entry, st, target);
+  else minionAttack(s, entry, st, target, shot);
   assistWardrum(s, entry, target);
 }
 function applySlowToMaybe() {}
@@ -1189,6 +1316,7 @@ function addChill(s, m, source) {
   m.chill = 0;
   if (stunEnemy(s, m, 1, source ? 0.2 * equipmentCount(source.unit, RECIPE.CONTROL) : 0)) {
     m.frozenUntil = m.stunUntil;
+    skillFx(s, 'iceBreak', m, m, 0.4);
     if (source?.def.kind === 'frostsong' && unlocked(source.unit, 12)) m.spreadChill = true;
   }
 }
@@ -1220,6 +1348,10 @@ function heroAttack(s, entry, st, target) {
   }
   const extraPct = hasCard(u, 'hero_life_damage') && rnd(s) < CV.lifeChance ? target.hp * CV.lifeDamage : 0;
   const roll = chance => rnd(s) < Math.min(1, chance + st.procChance);
+  const proc = (key, dur, radius = 0, to = target, delay = 0) => {
+    u.attackPose.power = true;
+    return skillFx(s, key, u.attackPose.origin, to, dur, radius, u.attackPose.release + delay);
+  };
   const swing = kind === 'berserker' && roll(0.1);
   const deadly = kind === 'bloodblade' && roll(0.1);
   if (deadly) pct *= 2 * star(u);
@@ -1228,29 +1360,44 @@ function heroAttack(s, entry, st, target) {
     u.lockHits = u.lockUid === target.uid ? u.lockHits + 1 : 1;
     u.lockUid = target.uid;
     pct *= 1 + Math.min(10, u.lockHits - 1) * 0.02 * star(u);
+    if (u.lockHits > 1) proc('lock', 0.45).weak = u.lockHits > 5 && unlocked(u, 12);
     if (u.lockHits > 5 && unlocked(u, 12)) crit += 0.3;
   }
   const arrowCrit = kind === 'shadowbow' ? scaled(u, [0.05, 0.08, 0.11, 0.14, 0.17]) : 0;
   const splitBonus = u.extraSplit || 0;
   const wasDebuffed = target.slowT > 0 || target.frozenUntil > s.time;
   const wasBurning = !!target.burning;
-  const primaryCrit = dealDamage(s, target, st.atk * pct, entry, st, entry.def.damageType, crit + arrowCrit, 'basic');
+  const primaryCrit = dealDamage(s, target, st.atk * pct, entry, st, entry.def.damageType, crit + arrowCrit, deadly || swing ? 'skillBasic' : 'basic');
   restoreHeroMana(s, entry, CONFIG.heroMana.onAttack + (kind === 'thunder' ? star(u) : 0) + equipmentCount(u, RECIPE.MANA_ON_HIT));
   if (extraPct) dealDamage(s, target, extraPct, entry, st);
   if (hasCard(u, 'hero_stun') && roll(CV.stunChance)) stunEnemy(s, target, CV.stunTime, st.controlBonus);
   attackEquipment(s, entry, st, target);
   const hit = (m, multiplier, chance = 0) => dealDamage(s, m, st.atk * multiplier, entry, st, entry.def.damageType, chance);
   const around = (count = Infinity) => nearbyEnemies(s, target, 1, count, target);
-  if (deadly && shouldRecast(s, u)) hit(target, pct);
+  if (deadly) {
+    proc('deadly', 0.32);
+    if (shouldRecast(s, u)) {
+      proc('deadly', 0.32, 0, target, 0.19).second = true;
+      hit(target, pct);
+    }
+  }
   if (swing) repeatSkill(s, u, () => {
+    proc('sweep', 0.35, 1);
     around().forEach(m => hit(m, pct));
-  }, () => { for (const m of [target, ...around()]) hit(m, pct); });
+  }, () => {
+    proc('sweep', 0.35, 1, target, 0.2).second = true;
+    for (const m of [target, ...around()]) hit(m, pct);
+  });
   if (kind === 'thunder' && roll(0.15)) repeatSkill(s, u, () => {
-    nearbyEnemies(s, center, st.range, 3).forEach(m => hit(m, star(u)));
+    for (const m of nearbyEnemies(s, center, st.range, 3)) {
+      proc('arc', 0.34, 0, m);
+      hit(m, star(u));
+    }
   });
   if (kind === 'nightmare') {
     if (u.darkStrike) {
       u.darkStrike = false;
+      proc('eclipse', 0.5, 1);
       repeatSkill(s, u, () => { for (const m of [target, ...around(2)]) hit(m, scaled(u, [0.8, 1.2, 1.6, 2, 2.4])); });
     }
     if ((u.drainReadyAt ?? 0) <= s.time) {
@@ -1260,6 +1407,8 @@ function heroAttack(s, entry, st, target) {
       if (donor) {
         const gained = restoreHeroMana(s, entry, Math.min(star(u), donor.mana), true);
         if (gained > 0) {
+          u.attackPose.power = true;
+          skillFx(s, 'drain', unitPos(donors[0]), center, 0.52);
           donor.mana -= gained;
           u.drainReadyAt = s.time + 1;
           u.drainProgress = (u.drainProgress || 0) + gained;
@@ -1271,17 +1420,27 @@ function heroAttack(s, entry, st, target) {
     }
   }
   if (kind === 'frostsong') {
-    if (wasDebuffed) repeatSkill(s, u, () => hit(target, 0.5 * star(u)));
+    if (wasDebuffed) {
+      if (target.alive) proc('iceSpike', 0.37, 0, target, 0.13);
+      repeatSkill(s, u, () => hit(target, 0.5 * star(u)));
+    }
     repeatSkill(s, u, () => addChill(s, target, entry));
   }
   if (kind === 'fireling') {
     repeatSkill(s, u, () => applyBurn(s, target, entry, st));
-    if (wasBurning && u.attacks % 3 === 0) repeatSkill(s, u, () => around(3).forEach(m => applyBurn(s, m, entry, st)));
+    if (wasBurning && u.attacks % 3 === 0) repeatSkill(s, u, () => {
+      u.attackPose.power = true;
+      for (const m of around(3)) {
+        skillFx(s, 'ember', target, m, 0.36, 0, 0.1);
+        applyBurn(s, m, entry, st);
+      }
+    });
   }
   if (kind === 'shadowbow') {
     repeatSkill(s, u, () => {
       for (const m of around(scaled(u, [1, 1, 2, 2, 3]) + splitBonus)) {
-        dealDamage(s, m, st.atk * scaled(u, [0.45, 0.55, 0.65, 0.75, 0.85]), entry, st, entry.def.damageType, arrowCrit, 'basic');
+        proc('splitArrow', 0.3, 0, m, 0).second = splitBonus > 0;
+        dealDamage(s, m, st.atk * scaled(u, [0.45, 0.55, 0.65, 0.75, 0.85]), entry, st, entry.def.damageType, arrowCrit, 'skillBasic');
         attackEquipment(s, entry, st, m, true);
       }
     });
@@ -1289,6 +1448,7 @@ function heroAttack(s, entry, st, target) {
   }
   if (kind === 'void' && u.attacks % 4 === 0) {
     u.voidStacks = Math.min(5, (u.voidStacks || 0) + 1);
+    proc('rift', 0.52, 1);
     repeatSkill(s, u, () => { for (const m of around(3)) hit(m, scaled(u, [0.6, 0.9, 1.2, 1.5, 1.8])); });
   }
   if (hasCard(u, 'hero_splash')) around().forEach(m => hit(m, 0.3));
@@ -1330,6 +1490,9 @@ function assistWardrum(s, attacker, target) {
       ? target : nearestTarget(s, center, st.range);
     if (!victim) continue;
     unit.assistHits = 0;
+    unit.attackPose = attackPose(s, entry, st, victim);
+    unit.attackPose.power = true;
+    skillFx(s, 'assist', unit.attackPose.origin, victim, 0.34, 0, unit.attackPose.release);
     repeatSkill(s, unit, () => {
       dealDamage(s, victim, st.atk * scaled(unit, [0.8, 1.2, 1.6, 2, 2.4]), entry, st);
       attackEquipment(s, entry, st, victim, true);
@@ -1359,22 +1522,33 @@ function tryHeroUltimate(s, entry, st, units, replay = false, priorTarget) {
     if (free) u.freeWaveCast = false;
     else u.mana = Math.max(0, (u.mana || 0) - cost);
   }
+  if (s.relics?.manaRefund) restoreHeroMana(s, entry, s.relics.manaRefund, true);
   u.casts = (u.casts || 0) + 1;
   if (hasCard(u, 'hero_after_cast')) u.afterCast = true;
   for (const item of u.equips || []) if (recipeIndex(item) === RECIPE.DOUBLE_SPEAR) item.speedUntil = s.time + 3;
   const level = star(u);
+  const aimed = ['frostsong', 'fireling', 'goldfang', 'shadowbow', 'hawkeye'].includes(kind);
+  const cast = skillFx(s, kind, from, aimed ? target : from, 0.8,
+    aimed ? 1.5 : st.range, replay ? 0.19 : 0);
+  cast.kind = 'ultimate';
+  cast.second = replay;
+  u.castPose = { at: s.time, facing: Math.sign((target?.x ?? from.x) - from.x) || u.attackPose?.facing || 1 };
   const hit = (m, pct, crit = 0) => dealDamage(s, m, st.atk * pct, entry, st, def.damageType, crit, 'ultimate');
   const local = () => nearbyEnemies(s, target, 1.5, Infinity);
   if (kind === 'bloodblade' || kind === 'thunder' || kind === 'nightmare') {
+    cast.points = inRange.map(({ x, y }) => ({ x, y }));
+    cast.overload = kind === 'thunder' && unlocked(u, 12) && u.casts % 4 === 0;
     const pct = kind === 'nightmare' ? scaled(u, [2.7, 4.5, 6.3, 8.1, 9.9])
-      : 3 * level * (kind === 'thunder' && unlocked(u, 12) && u.casts % 4 === 0 ? 2 : 1);
+      : 3 * level * (cast.overload ? 2 : 1);
     inRange.forEach(m => hit(m, pct));
     if (kind === 'nightmare') {
       if (unlocked(u, 12)) {
         let left = 10;
         for (const ally of others) {
           const amount = (u.drained?.[ally.unit.uid] || 0) * 0.25;
-          left -= restoreHeroMana(s, ally, Math.min(left, amount), true);
+          const restored = restoreHeroMana(s, ally, Math.min(left, amount), true);
+          if (restored > 0) skillFx(s, 'drain', from, unitPos(ally), 0.52);
+          left -= restored;
         }
       }
       u.drained = {};
@@ -1383,7 +1557,7 @@ function tryHeroUltimate(s, entry, st, units, replay = false, priorTarget) {
     u.frenzyUntil = s.time + 5;
     if (unlocked(u, 12)) inRange.forEach(m => stunEnemy(s, m, 0.6 * level, st.controlBonus));
   } else if (kind === 'frostsong') {
-    s.heroEffects.push({ kind: 'frostField', x: target.x, y: target.y, radius: 1.5,
+    s.heroEffects.push({ kind: 'frostField', x: target.x, y: target.y, radius: 1.5, startedAt: s.time,
       entry, stats: st, ticks: 6, nextAt: s.time + 0.5, pct: level });
   } else if (kind === 'fireling') {
     for (const m of local()) {
@@ -1391,42 +1565,48 @@ function tryHeroUltimate(s, entry, st, units, replay = false, priorTarget) {
       hit(m, scaled(u, [2, 3.2, 4.4, 5.6, 6.8]));
       if (!m.alive || !burn) continue;
       m.burning = null;
+      skillFx(s, 'ignite', m, m, 0.38, 0, 0.14);
       dealDamage(s, m, burn.stats.atk * burn.pct * burn.ticks, entry, st, def.damageType, 0, 'ultimate');
       if (!m.alive && unlocked(u, 12)) s.heroEffects.push({ kind: 'firePatch', x: m.x, y: m.y,
         radius: 1, entry, stats: st, expiresAt: s.time + 2, seen: new Set() });
     }
   } else if (kind === 'wardrum') {
     u.marchUntil = s.time + 5;
+    cast.points = units.filter(e => adjacentCells(e.cell, entry.cell)).map(unitPos);
   } else if (kind === 'goldfang') {
     local().forEach(m => hit(m, 5 * level));
   } else if (kind === 'hawkeye') {
     hit(target, 10 * level);
-    s.effects.push({ kind: 'heroArrow', x: from.x, y: from.y, x2: target.x, y2: target.y, t: 0.38 });
   } else if (kind === 'shadowbow') {
-    for (const m of local().slice(0, 6)) hit(m, scaled(u, [2.2, 3.6, 5, 6.4, 7.8]), scaled(u, [0.05, 0.08, 0.11, 0.14, 0.17]));
+    for (const m of local().slice(0, 6)) {
+      cast.points.push({ x: m.x, y: m.y });
+      hit(m, scaled(u, [2.2, 3.6, 5, 6.4, 7.8]), scaled(u, [0.05, 0.08, 0.11, 0.14, 0.17]));
+    }
   } else if (kind === 'starprayer') {
-    for (const ally of others) restoreHeroMana(s, ally, 10 * level);
+    for (const ally of others) {
+      if (restoreHeroMana(s, ally, 10 * level) > 0) cast.points.push(unitPos(ally));
+    }
   } else if (kind === 'void') {
     const victims = s.monsters.filter(m => m.alive);
+    cast.points = victims.map(({ x, y }) => ({ x, y }));
     const stacks = u.voidStacks || 0;
     u.voidStacks = 0;
     if (stacks === 5 && unlocked(u, 12)) {
       const highest = victims.reduce((best, m) => m.hp > best.hp ? m : best);
+      skillFx(s, 'rift', from, highest, 0.62, 0.75, 0.12);
       hit(highest, scaled(u, [1.2, 2, 2.8, 3.6, 4.4]));
     }
     victims.forEach(m => hit(m, scaled(u, [1.5, 2.4, 3.3, 4.2, 5.1]) + stacks * scaled(u, [0.15, 0.2, 0.25, 0.3, 0.35])));
   }
   for (const priest of others) {
     if (priest.def.kind !== 'starprayer' || priest.unit.silence > 0 || !adjacentCells(entry.cell, priest.cell)) continue;
-    if ((priest.unit.echoReadyAt ?? 0) <= s.time && restoreHeroMana(s, priest, 5) > 0) priest.unit.echoReadyAt = s.time + 1;
+    if ((priest.unit.echoReadyAt ?? 0) <= s.time && restoreHeroMana(s, priest, 5) > 0) {
+      priest.unit.echoReadyAt = s.time + 1;
+      skillFx(s, 'echo', from, unitPos(priest), 0.5);
+    }
     if (unlocked(priest.unit, 12)) u.starBlessingUntil = s.time + 3;
   }
-  if (target && kind !== 'hawkeye') {
-    const atTarget = ['frostsong', 'fireling', 'goldfang', 'shadowbow'].includes(kind);
-    const pos = atTarget ? target : from;
-    s.effects.push({ kind: 'heroImpact', x: pos.x, y: pos.y, radius: (atTarget ? 1.5 : st.range) * LAYOUT.cell, t: 0.55 });
-  }
-  s.floats.push({ x: from.x, y: from.y - 30, text: skill.name, t: 0.85, color: '#ffc06e' });
+  if (!replay) s.floats.push({ x: from.x, y: from.y - 35, text: skill.name, t: 0.85, color: '#ffc06e' });
   const echoes = equipmentCount(u, RECIPE.ECHO);
   if (!replay && echoes && rnd(s) < Math.min(1, echoes * 0.16)) tryHeroUltimate(s, entry, unitStats(s, entry), units, true, target);
 }
@@ -1437,6 +1617,7 @@ function tickHeroEffect(s, field) {
     if (s.time + 1e-9 < field.nextAt) return true;
     if (!s.cells.some(c => c?.units?.includes(entry.unit))) return false;
     const wind = kind === 'minionWind';
+    skillFx(s, wind ? 'gust' : 'meteor', field, field, wind ? 0.52 : 0.72, field.radius);
     const killed = [];
     for (const m of nearbyEnemies(s, field, field.radius, 4)) {
       dealDamage(s, m, stats.atk * pct, entry, stats);
@@ -1446,6 +1627,7 @@ function tickHeroEffect(s, field) {
     if (!wind && unlocked(entry.unit, 6)) {
       const exploded = new Set();
       for (const corpse of killed) {
+        skillFx(s, 'nova', corpse, corpse, 0.48, 0.75, 0.2);
         for (const enemy of nearbyEnemies(s, corpse, 0.75, 3)) {
           if (exploded.has(enemy)) continue;
           exploded.add(enemy);
@@ -1470,6 +1652,7 @@ function tickHeroEffect(s, field) {
   field.ticks--;
   if (kind === 'frostField') {
     field.nextAt += 0.5;
+    skillFx(s, 'frostPulse', field, field, 0.46, field.radius);
     for (const m of nearbyEnemies(s, field, field.radius, Infinity)) {
       dealDamage(s, m, stats.atk * pct, entry, stats, entry.def.damageType, 0, 'ultimate');
       addChill(s, m, entry);
@@ -1557,10 +1740,11 @@ function update(s, dt) {
       m.frozenUntil = 0;
       if (m.spreadChill) {
         m.spreadChill = false;
+        skillFx(s, 'frostPulse', m, m, 0.35, 1);
         for (const enemy of nearbyEnemies(s, m, 1, Infinity, m)) addChill(s, enemy);
       }
     }
-    m.dist += baseSpeed * m.speedMul * (1 - slow) * activeDt;
+    m.dist += baseSpeed * m.speedMul * (1 - slow) * (1 - Math.min(0.9, s.relics?.monsterSlow || 0)) * activeDt;
     const p = pathPos(m.dist);
     m.x = p.x; m.y = p.y;
     if (m.hit > 0) m.hit -= dt;
@@ -1591,6 +1775,7 @@ function update(s, dt) {
         && livingNormalCount(s) >= Math.ceil(CONFIG.waves.monsterCap * 0.7)) {
       u.lastStandUntil = s.time + 5;
       u.lastStandReadyAt = s.time + 20;
+      skillFx(s, 'rage', unitPos(e), unitPos(e), 0.56);
     }
     let st = unitStats(s, e);
     if (u.cd > 0) u.cd -= dt;
@@ -1649,6 +1834,7 @@ function update(s, dt) {
         s.barPaused = true; // 进度条走满且 Boss 未死：暂停，不进入下一波
       } else if (s.wave < CONFIG.rules.totalWaves) {
         const over = Math.max(0, s.waveTimer - CONFIG.waves.interval);
+        pushEvent(s, 'waveclear', { wave: s.wave });
         startWave(s, s.wave + 1);
         s.waveTimer = over;
       } else {
@@ -1658,7 +1844,7 @@ function update(s, dt) {
   }
 
   // 存活怪物上限（不含 Boss 与精英）
-  if (livingNormalCount(s) > CONFIG.waves.monsterCap) { defeat(s, '存活怪物超过 ' + CONFIG.waves.monsterCap); return; }
+  if (livingNormalCount(s) > monsterCap(s)) { defeat(s, '存活怪物超过 ' + monsterCap(s)); return; }
 
   checkVictory(s);
   if (isEnded(s)) s.pendingKillRewards = 0; // 结算时清空待领次数
@@ -1666,12 +1852,16 @@ function update(s, dt) {
   // 视觉效果计时
   for (const f of s.floats) { f.t -= dt; f.y -= 24 * dt; }
   s.floats = s.floats.filter((f) => f.t > 0);
-  for (const f of s.effects) f.t -= dt;
+  for (const f of s.effects) f.t = f.endAt == null ? f.t - dt : f.endAt - s.time;
   s.effects = s.effects.filter((f) => f.t > 0);
   for (const p of s.projectiles) {
-    p.t += dt;
+    p.t = p.startAt == null ? p.t + dt : s.time - p.startAt;
     const m = s.monsters.find((mm) => mm.uid === p.tx);
     if (m) { p.tx2 = m.x; p.ty2 = m.y; }
+    if (p.t >= p.dur && !p.piercing) {
+      const at = { x: p.tx2, y: p.ty2 };
+      skillFx(s, 'impact', at, at, 0.16).double = p.volley;
+    }
   }
   s.projectiles = s.projectiles.filter((p) => p.t < p.dur);
 }
@@ -1688,10 +1878,10 @@ function metaBonusFromPoints(points) {
 
 const api: any = {
 CONFIG, MINION, HERO, EQUIP, BUFF, GENERAL_CARDS, HERO_CARDS, CELLS, LAYOUT, PATH,
-mulberry32, createGame, rnd, pick, uid, isBossWave, pushEvent, population, popCap, cellsAllOccupied, summonCost, sellPrice, emptyCells, countMinions, livingNormalCount, canSummon, rollQuality, newMinionUnit, placeMinion, summon, canMergeCell, mergeCell, sellMinion, moveCell, recipeStatus, heroRecipeOrder, equipmentRecipeOrder, craftHero, bagCount, addEquipment, makeLowEquip, itemName, sellEquipment, equipmentSalePrice, previewEquipmentMerge, itemStats, makeFinishedEquip, heroManaCost, heroUltimateUnlocked, addStats, mergeBag, findHeroByUid, equipFromBag, unequip, normalHp, waveCount, spawnMonster, startWave, spawnFromQueue, cellRect, cellCenter, pathPos, allUnits, unitStats, dealDamage, killMonster, onBossKilled, rollBuffChoices, applyBuff, isEnded, recordRewardKills, openKillReward, canRefreshLevelReward, refreshLevelReward, chooseKillReward, chooseBuff, checkVictory, defeat, applySlow, attack, applySlowToMaybe, projectileColor, unitPos, nearestTarget, silenceRandom, update, metaBonusFromPoints, heroLevelFromPoints, chooseHeroCard,
+mulberry32, createGame, rnd, pick, uid, isBossWave, pushEvent, population, popCap, monsterCap, cellsAllOccupied, summonCost, sellPrice, emptyCells, countMinions, livingNormalCount, canSummon, rollQuality, newMinionUnit, placeMinion, summon, canMergeCell, mergeCell, sellMinion, moveCell, recipeStatus, heroRecipeOrder, equipmentRecipeOrder, craftHero, bagCount, addEquipment, makeLowEquip, itemName, sellEquipment, equipmentSalePrice, previewEquipmentMerge, itemStats, makeFinishedEquip, heroManaCost, heroUltimateUnlocked, addStats, mergeBag, findHeroByUid, equipFromBag, unequip, normalHp, waveCount, spawnMonster, startWave, spawnFromQueue, cellRect, cellCenter, pathPos, allUnits, unitStats, dealDamage, killMonster, onBossKilled, rollBuffChoices, applyBuff, isEnded, recordRewardKills, openKillReward, canRefreshLevelReward, refreshLevelReward, chooseKillReward, chooseBuff, checkVictory, defeat, applySlow, attack, applySlowToMaybe, projectileColor, unitPos, nearestTarget, silenceRandom, update, metaBonusFromPoints, heroLevelFromPoints, chooseHeroCard,
 };
 export default api;
 export {
 CONFIG, MINION, HERO, EQUIP, BUFF, GENERAL_CARDS, HERO_CARDS, CELLS, LAYOUT, PATH,
-mulberry32, createGame, rnd, pick, uid, isBossWave, pushEvent, population, popCap, cellsAllOccupied, summonCost, sellPrice, emptyCells, countMinions, livingNormalCount, canSummon, rollQuality, newMinionUnit, placeMinion, summon, canMergeCell, mergeCell, sellMinion, moveCell, recipeStatus, heroRecipeOrder, equipmentRecipeOrder, craftHero, bagCount, addEquipment, makeLowEquip, itemName, sellEquipment, equipmentSalePrice, previewEquipmentMerge, itemStats, makeFinishedEquip, heroManaCost, heroUltimateUnlocked, addStats, mergeBag, findHeroByUid, equipFromBag, unequip, normalHp, waveCount, spawnMonster, startWave, spawnFromQueue, cellRect, cellCenter, pathPos, allUnits, unitStats, dealDamage, killMonster, onBossKilled, rollBuffChoices, applyBuff, isEnded, recordRewardKills, openKillReward, canRefreshLevelReward, refreshLevelReward, chooseKillReward, chooseBuff, checkVictory, defeat, applySlow, attack, applySlowToMaybe, projectileColor, unitPos, nearestTarget, silenceRandom, update, metaBonusFromPoints, heroLevelFromPoints, chooseHeroCard,
+mulberry32, createGame, rnd, pick, uid, isBossWave, pushEvent, population, popCap, monsterCap, cellsAllOccupied, summonCost, sellPrice, emptyCells, countMinions, livingNormalCount, canSummon, rollQuality, newMinionUnit, placeMinion, summon, canMergeCell, mergeCell, sellMinion, moveCell, recipeStatus, heroRecipeOrder, equipmentRecipeOrder, craftHero, bagCount, addEquipment, makeLowEquip, itemName, sellEquipment, equipmentSalePrice, previewEquipmentMerge, itemStats, makeFinishedEquip, heroManaCost, heroUltimateUnlocked, addStats, mergeBag, findHeroByUid, equipFromBag, unequip, normalHp, waveCount, spawnMonster, startWave, spawnFromQueue, cellRect, cellCenter, pathPos, allUnits, unitStats, dealDamage, killMonster, onBossKilled, rollBuffChoices, applyBuff, isEnded, recordRewardKills, openKillReward, canRefreshLevelReward, refreshLevelReward, chooseKillReward, chooseBuff, checkVictory, defeat, applySlow, attack, applySlowToMaybe, projectileColor, unitPos, nearestTarget, silenceRandom, update, metaBonusFromPoints, heroLevelFromPoints, chooseHeroCard,
 };

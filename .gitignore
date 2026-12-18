@@ -13,6 +13,10 @@ native
 #//////////////////////////
 node_modules/
 
+# Python asset generation caches
+__pycache__/
+*.pyc
+
 #//////////////////////////
 # VSCode
 #//////////////////////////
